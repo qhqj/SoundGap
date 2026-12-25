@@ -51,6 +51,8 @@ import {
   Languages,
 } from 'lucide-vue-next';
 import Timeline from './Timeline.vue';
+import { blankGuide, applyGuide, matcher, parseTerms, termsFor, type Guide } from './guide.ts';
+import { englishRows, isEnglish } from './english.ts';
 const elapsed = ref(0),
   started = ref(0);
 let ticker = 0;
@@ -101,6 +103,7 @@ const empty = () => ({
   mutes: [] as any[],
   captions: [] as any[],
   targetLang: 'en',
+  guides: {} as Record<string, Guide>,
   captionView: '原文' as CaptionView,
   marks: [] as number[],
 });
@@ -227,7 +230,7 @@ async function load(f: string, restore?: any, proxy = false) {
   playlist = [];
   state.value = { ...empty(), ...pr?.state };
   Object.assign(style, pr?.style);
-  Object.assign(cueOptions, pr?.cueOptions);
+  Object.assign(cueOptions, defaultCues(), pr?.cueOptions);
   last = snapshot();
   undoList.value = pr?.history || [];
   redoList.value = [];
@@ -253,6 +256,7 @@ function fresh() {
   media.value = null;
   path.value = file.value = '';
   state.value = empty();
+  Object.assign(cueOptions, defaultCues());
   last = snapshot();
   undoList.value = [];
   redoList.value = [];
@@ -919,7 +923,9 @@ const style = reactive({
   margin: 45,
   background: false,
 });
-const cueOptions = reactive({
+const defaultCues = () => ({
+  smartEnglish: true,
+  englishLimit: 66,
   joinShort: false,
   limit: 22,
   max: 6,
@@ -927,6 +933,7 @@ const cueOptions = reactive({
   names: false,
   fillers: true,
 });
+const cueOptions = reactive(defaultCues());
 const out = reactive({
   ext: 'mp4',
   sub: 'none',
@@ -952,12 +959,70 @@ const languages: Record<string, string> = {
   de: '德语',
 };
 const views: CaptionView[] = ['原文', '双语', '译文'];
+const useEnglish = computed(() => cueOptions.smartEnglish && isEnglish(wordList.value));
+const guide = computed(() => state.value.guides[state.value.targetLang] || blankGuide());
+const findTerms = computed(() => matcher(guide.value.terms));
+const legacy = computed(() =>
+  state.value.captions.some((c) => {
+    const record = c.translations?.[state.value.targetLang];
+    return record && record.machine === undefined;
+  }),
+);
+const draft = reactive({ background: '', terms: '', legacy: false });
+const parsed = computed(() => {
+  try {
+    return { items: parseTerms(draft.terms), error: '' };
+  } catch (e) {
+    return { items: [], error: (e as Error).message };
+  }
+});
+function showGuide() {
+  draft.background = guide.value.background;
+  draft.terms = guide.value.terms.map((t) => t.source + ' → ' + t.target).join('\n');
+  draft.legacy = false;
+  panel.value = '翻译背景与术语';
+}
+async function glossaryFile(save: boolean) {
+  try {
+    if (save) {
+      const tsv = parsed.value.items.map((t) => t.source + '\t' + t.target).join('\n');
+      await api.call('glossary', { tsv: tsv + '\n' });
+    } else {
+      const file = await api.call('glossary');
+      if (file) {
+        const terms = parseTerms([draft.terms, file].join('\n'));
+        draft.terms = terms.map((t) => t.source + ' → ' + t.target).join('\n');
+      }
+    }
+  } catch (e) {
+    fail(e);
+  }
+}
+function saveGuide() {
+  if (parsed.value.error || busy.value || locks.value[0]) return;
+  const g = { background: draft.background.trim(), terms: parsed.value.items };
+  const lang = state.value.targetLang;
+  applyGuide(state.value.captions, lang, guide.value, g, draft.legacy);
+  state.value.guides[lang] = g;
+  panel.value = '';
+  change();
+}
+const termWarnings = computed(() =>
+  captions.value.map((c) => {
+    const line = translated(c, state.value.targetLang);
+    if (!line) return '';
+    return termsFor(findTerms.value, c.text)
+      .filter((t) => !line.toLowerCase().includes(t.target.toLowerCase()))
+      .map((t) => t.source + ' → ' + t.target)
+      .join('、');
+  }),
+);
 const pendingCues = computed(() =>
   captions.value.filter((c) => !translated(c, state.value.targetLang)),
 );
-function setLine(c: any, lang: string, text: string) {
+function setLine(c: any, lang: string, text: string, machine = false) {
   c.origin.translations ??= {};
-  c.origin.translations[lang] = { source: c.text, text: text.trim() };
+  c.origin.translations[lang] = { source: c.text, text: text.trim(), machine };
 }
 function revise(c: any, text: string) {
   if (locks.value[0]) return;
@@ -977,12 +1042,14 @@ function translateCues() {
     const result = await api.call('translate', {
       ...base(),
       targetLang: lang,
+      background: guide.value.background,
       lines: captions.value.flatMap((c, i, all) =>
         translated(c, lang)
           ? []
           : [
               {
                 text: c.text,
+                terms: termsFor(findTerms.value, c.text),
                 previous: all[i - 1]?.text.slice(-150) || '',
                 following: all[i + 1]?.text.slice(0, 150) || '',
               },
@@ -996,7 +1063,7 @@ function translateCues() {
       result.length !== pending.length
     )
       throw Error('字幕或剪辑已变化，未覆盖现有内容。请重新发起翻译');
-    pendingCues.value.forEach((c, i) => setLine(c, lang, result[i]));
+    pendingCues.value.forEach((c, i) => setLine(c, lang, result[i], true));
     if (state.value.captionView === '原文') state.value.captionView = '双语';
     change();
   });
@@ -1030,7 +1097,16 @@ function generate() {
     .filter((w) => cueOptions.fillers || !/^[嗯啊哦呃额]+[，。！？]*$/.test(w.text))
     .map((w) => ({ ...w, text: cueOptions.punct ? w.text : w.text.replace(/\p{P}/gu, '') }));
   const segment = cueOptions.joinShort ? balancedRows : rows;
-  const generated = segment(words, cueOptions.limit, cueOptions.max * 1e6).map((r) => {
+  const grouped = useEnglish.value
+    ? englishRows(
+        words,
+        cueOptions.englishLimit,
+        cueOptions.max * 1e6,
+        guide.value.terms,
+        length.value,
+      )
+    : segment(words, cueOptions.limit, cueOptions.max * 1e6);
+  const generated = grouped.map((r) => {
     const prefix = cueOptions.names && r.speaker ? r.speaker + '　' : '';
     return { ...r, prefix, text: prefix + r.text, tokens: words.slice(r.first, r.last + 1) };
   });
@@ -1241,7 +1317,7 @@ function clearCache() {
               <Download />导出字幕
             </button>
           </div>
-          <div class="tools compact translation" v-if="captions.length">
+          <div class="tools compact translation" v-if="wordList.length || captions.length">
             <Languages />
             <select
               aria-label="目标语言"
@@ -1251,6 +1327,15 @@ function clearCache() {
             >
               <option v-for="(name, code) in languages" :value="code">{{ name }}</option>
             </select>
+            <button
+              class="guide-open"
+              title="翻译背景与术语"
+              :class="{ on: guide.background || guide.terms.length }"
+              :disabled="!!busy || locks[0]"
+              @click="showGuide"
+            >
+              背景与术语<span v-if="guide.terms.length">{{ guide.terms.length }}</span>
+            </button>
             <button v-if="!prefs.mtEngine || !prefs.mtReady" @click="panel = '设置'">
               配置翻译模型
             </button>
@@ -1261,7 +1346,13 @@ function clearCache() {
               @click="translateCues"
               title="用本地 Hy-MT3 翻译缺失或已变化的字幕，保留已有译文"
             >
-              {{ pendingCues.length ? '翻译 ' + pendingCues.length + ' 条' : '已译完' }}
+              {{
+                !captions.length
+                  ? '翻译'
+                  : pendingCues.length
+                    ? '翻译 ' + pendingCues.length + ' 条'
+                    : '已译完'
+              }}
             </button>
             <i />
             <select
@@ -1321,11 +1412,12 @@ function clearCache() {
                 :value="translated(c, state.targetLang)"
                 :placeholder="
                   c.origin.translations?.[state.targetLang]?.text
-                    ? '原文已变化，待重译'
+                    ? '原文或翻译设置已变化，待重译'
                     : '待翻译 · 可直接输入' + languages[state.targetLang]
                 "
                 @change="revise(c, ($event.target as HTMLTextAreaElement).value)"
               ></textarea>
+              <div class="term-check" v-if="termWarnings[i]">核对术语 · {{ termWarnings[i] }}</div>
               <div class="row">
                 <small>源秒</small
                 ><input
@@ -1798,6 +1890,59 @@ function clearCache() {
             </button>
           </div></template
         >
+        <template v-if="panel === '翻译背景与术语'">
+          <div class="guide-form">
+            <div class="row">
+              <b>翻译背景</b><i /><small
+                >本项目 · {{ languages[state.targetLang] }}　{{ draft.background.length }} /
+                500</small
+              >
+            </div>
+            <textarea
+              aria-label="翻译背景"
+              rows="3"
+              maxlength="500"
+              v-model="draft.background"
+              placeholder="填写访谈主题、人物关系、领域或表达风格。将与前后文一起提供给本地模型。"
+            ></textarea>
+            <div class="row">
+              <b>专业术语表</b><small>{{ parsed.items.length }} / 500</small><i />
+              <button @click="glossaryFile(false)">导入 TSV</button>
+              <button :disabled="!parsed.items.length" @click="glossaryFile(true)">导出 TSV</button>
+            </div>
+            <textarea
+              aria-label="专业术语表"
+              rows="7"
+              class="terms"
+              spellcheck="false"
+              v-model="draft.terms"
+              placeholder="每行一组，原词和译词之间用 → 或制表符分隔。&#10;可以从表格中直接粘贴两列。"
+            ></textarea>
+            <small class="term-check" v-if="parsed.error">{{ parsed.error }}</small>
+            <small v-else
+              >英文不区分大小写，优先匹配长词。仅向模型提供本条命中的术语，未采用指定译法时会标注提醒。</small
+            >
+            <label v-if="legacy"
+              ><input
+                v-model="draft.legacy"
+                type="checkbox"
+              />将旧版未标记的译文也列为待重译（可能含手改）</label
+            >
+            <small
+              >背景改变后需重译机器译文。仅修改术语时，只需重译匹配变化的条目。手工校对的译文会保留。</small
+            >
+            <div class="row">
+              <i /><button @click="panel = ''">取消</button
+              ><button
+                class="primary"
+                :disabled="!!parsed.error || !!busy || locks[0]"
+                @click="saveGuide"
+              >
+                应用设置
+              </button>
+            </div>
+          </div>
+        </template>
         <template v-if="panel === '字幕设置'">
           <div class="row">
             <button
@@ -1836,17 +1981,35 @@ function clearCache() {
             />
           </div>
           <div class="row">
-            每条最多 <input type="number" min="4" max="80" v-model="cueOptions.limit" /> 字
+            每条最多
+            <input
+              v-if="useEnglish"
+              aria-label="英文字符上限"
+              type="number"
+              min="12"
+              max="160"
+              v-model="cueOptions.englishLimit"
+            />
+            <input v-else type="number" min="4" max="80" v-model="cueOptions.limit" />
+            {{ useEnglish ? '英文字符' : '字' }}
             <input type="number" min="1" max="20" v-model="cueOptions.max" /> 秒
           </div>
           <div class="row">
             <label><input type="checkbox" v-model="cueOptions.punct" />保留标点</label
             ><label><input type="checkbox" v-model="cueOptions.names" />显示说话人</label
             ><label><input type="checkbox" v-model="cueOptions.fillers" />保留语气词</label>
-            <label title="生成时优先在标点和词边界断句，尽量避免不足 0.8 秒的字幕"
+            <label v-if="isEnglish(wordList)" title="按英文句意、停顿和术语断句，保留说话人边界"
+              ><input type="checkbox" v-model="cueOptions.smartEnglish" />英文智能断句</label
+            >
+            <label
+              v-if="!useEnglish"
+              title="生成时优先在标点和词边界断句，尽量避免不足 0.8 秒的字幕"
               ><input type="checkbox" v-model="cueOptions.joinShort" />合并短句</label
             >
           </div>
+          <small v-if="useEnglish"
+            >优先保留完整英文短语、称谓和已设置的术语。朗读间隙内可短暂延长显示，不移动原词时间。</small
+          >
           <small>断句选项在下次生成时生效。样式适用于 ASS 和硬字幕，预览为近似效果。</small>
           <div class="row">
             <button @click="generate">重新生成</button><i /><button

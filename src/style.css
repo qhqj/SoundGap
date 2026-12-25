@@ -624,3 +624,34 @@ footer {
   display: flex;
   justify-content: center;
 }
+.guide-form {
+  display: grid;
+  gap: 10px;
+}
+.guide-form textarea {
+  width: 100%;
+  line-height: 1.55;
+  resize: vertical;
+  padding: 9px 11px;
+  user-select: text;
+}
+.guide-form .terms {
+  font-family: ui-monospace, monospace;
+  tab-size: 4;
+}
+.guide-form small {
+  line-height: 1.55;
+}
+.guide-form .row button:not(.primary) {
+  color: #9ecaff;
+}
+.guide-open span {
+  color: #aecfff;
+  font-variant-numeric: tabular-nums;
+}
+.term-check {
+  color: #f0bb70;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  padding: 3px 0;
+}

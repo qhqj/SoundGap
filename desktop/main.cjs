@@ -278,6 +278,17 @@ ipcMain.handle('sg', async (event, op, d) => {
       recent(file);
       return file;
     }
+    case 'glossary': {
+      if (typeof d.tsv === 'string') {
+        const file = await saveAs('声隙翻译术语', 'tsv');
+        if (file) fs.writeFileSync(file, d.tsv, { encoding: 'utf8', flag: 'wx' });
+        return;
+      }
+      const file = await choose('导入术语表', ['tsv', 'txt']);
+      if (!file) return null;
+      if (fs.statSync(file).size > 512 * 1024) throw Error('术语文件不能超过 512 KB');
+      return fs.readFileSync(file, 'utf8');
+    }
     case 'dictionary': {
       if (d.list) {
         const file = await saveAs('声隙词库', 'json');

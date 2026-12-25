@@ -34,7 +34,9 @@ def run(req):
     if op == "translate":
         from translation import translate
 
-        return translate(req["lines"], req["targetLang"], report)
+        return translate(
+            req["lines"], req["targetLang"], report, req.get("background", "")
+        )
     if op == "thumbs":
         return thumbs(path, meta, folder, int(req["a"]), int(req["b"]), req["count"])
     if op == "export":

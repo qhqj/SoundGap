@@ -45,14 +45,25 @@ def request(path, data=None, timeout=60):
         conn.close()
 
 
-def translate_one(text, language, previous, following):
+def translate_one(text, language, previous, following, background="", terms=()):
+
     # Keep the background outside the text to translate.
     context = f"前文：{previous}\n后文：{following}"
+    if background:
+        context = background + "\n" + context
+    references = ""
+    if terms:
+        references = "参考下面的翻译：\n" + "".join(
+            f"{src} 翻译成 {dest}\n" for src, dest in terms
+        )
     prefix = (
-        f"【背景信息】\n{context}\n请结合背景信息，" if previous or following else ""
+        f"【背景信息】\n{context}\n请结合背景信息，"
+        if background or previous or following
+        else ""
     )
     prompt = (
-        prefix
+        references
+        + prefix
         + f"将以下文本翻译为{language}，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}"
     )
     result = request(
@@ -71,7 +82,28 @@ def translate_one(text, language, previous, following):
     return " ".join(value.splitlines())
 
 
-def translate(lines, target, report):
+def line_terms(line):
+    terms = []
+    for term in line.get("terms", []):
+        src, dest = term["source"], term["target"]
+        if any(
+            not isinstance(t, str)
+            or not t.strip()
+            or len(t) > 80
+            or "\n" in t
+            or "\r" in t
+            for t in (src, dest)
+        ):
+            raise ValueError("术语应为 1 到 80 个字符的单行文字")
+        terms.append((src, dest))
+    if sum(len(a) + len(b) + 10 for a, b in terms) > 650:
+        raise ValueError("一条字幕命中术语过多，请先拆分字幕")
+    return tuple(terms)
+
+
+def translate(lines, target, report, background=""):
+    if not isinstance(background, str) or len(background) > 500:
+        raise ValueError("翻译背景最多 500 个字符")
     if target not in LANGUAGES or not isinstance(lines, list) or not lines:
         raise ValueError("请选择目标语言和待翻译字幕")
     texts = [line["text"] for line in lines]
@@ -123,6 +155,8 @@ def translate(lines, target, report):
                 LANGUAGES[target],
                 line["previous"][-150:],
                 line["following"][:150],
+                background.strip(),
+                line_terms(line),
             )
             if key not in cache:
                 cache[key] = translate_one(*key)

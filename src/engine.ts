@@ -164,7 +164,7 @@ export function jobsFor(
 export type CaptionView = '原文' | '双语' | '译文';
 export function translated(c: any, lang: string): string {
   const record = c.origin.translations?.[lang];
-  return record?.source === c.text ? record.text.trim() : '';
+  return record?.source === c.text && !record.stale ? record.text.trim() : '';
 }
 export function captionText(c: any, lang: string, view: CaptionView, strict = false) {
   if (view === '原文') return c.text;

@@ -158,3 +158,32 @@ def test_soft_caption_language():
     assert render.subtitle_language({"view": "双语", "targetLang": "en"}) == "mul"
     assert render.subtitle_language({"view": "译文", "targetLang": "ja"}) == "jpn"
     assert render.subtitle_language({"view": "原文"}) == "und"
+
+
+def test_background_and_glossary_prompt(monkeypatch):
+    import translation
+
+    def fake(path, data):
+        prompt = data["messages"][0]["content"]
+        assert "前文：before" in prompt and "后文：after" in prompt
+        assert "机器人" in prompt and "arm 翻译成 机械臂" in prompt
+        assert prompt.endswith("Move the arm.")
+        return {
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": "移动机械臂。"}}
+            ]
+        }
+
+    monkeypatch.setattr(translation, "request", fake)
+    terms = translation.line_terms({"terms": [{"source": "arm", "target": "机械臂"}]})
+    assert (
+        translation.translate_one(
+            "Move the arm.", "简体中文", "before", "after", "机器人", terms
+        )
+        == "移动机械臂。"
+    )
+    assert translation.line_terms({}) == ()
+    with pytest.raises(ValueError, match="单行"):
+        translation.line_terms({"terms": [{"source": "a\nb", "target": "c"}]})
+    with pytest.raises(ValueError, match="500"):
+        translation.translate([{"text": "hello"}], "zh", print, "字" * 501)
