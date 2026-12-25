@@ -1,0 +1,27 @@
+{
+ "name": "soundgap",
+ "productName": "声隙 SoundGap",
+ "version": "0.1.0",
+ "private": true,
+ "license": "SEE LICENSE IN LICENSE",
+ "main": "desktop/main.cjs",
+ "scripts": {
+  "build": "vue-tsc --noEmit && vite build --base=./",
+  "start": "npm run build && electron .",
+  "package": "npm run build && bash scripts/package.sh",
+  "test": "node --experimental-strip-types --test tests/*.test.mjs && python -m pytest -q"
+ },
+ "dependencies": {
+  "@vitejs/plugin-vue": "^6.1.2",
+  "electron": "^45.8.2",
+  "lucide-vue-next": "^1.0.0",
+  "prettier": "^3.10.3",
+  "typescript": "^5.9.3",
+  "vite": "^8.4.6",
+  "vue": "^3.5.48",
+  "vue-tsc": "^3.4.4"
+ },
+ "devDependencies": {
+  "playwright-core": "^1.66.1"
+ }
+}

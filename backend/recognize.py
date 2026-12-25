@@ -135,6 +135,7 @@ def infer(
                     text=text,
                     language=language or "Chinese",
                 )
+                pending = ""
                 for unit, label in bind(text, out.segments):
                     s = a + round(unit["start"] * SR)
                     e = min(b, a + round(unit["end"] * SR))
@@ -144,6 +145,11 @@ def infer(
                     end = offset + round(e * 1e6 / SR)
                     if end <= start:
                         skipped.append(label)
+                        if words and 0 <= start - words[-1]['b'] <= 80000:
+                            words[-1]['text']+=label
+                            words[-1]['review']=True
+                        else:
+                            pending+=label
                         continue
                     if words and start < words[-1]["b"]:
                         prev = words[-1]
@@ -153,7 +159,8 @@ def infer(
                             and end <= prev["b"] + 40000
                         ):
                             continue
-                    words.append(dict(a=start, b=end, text=label, speaker=""))
+                    words.append(dict(a=start, b=end, text=pending+label, speaker="",review=bool(pending)))
+                    pending=""
             report("强制对齐", (n + 1) / len(parts))
             mx.clear_cache()
         stats["align"] = time.perf_counter() - t
