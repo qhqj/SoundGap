@@ -8,7 +8,7 @@ const path=ref(''),file=ref(''),track=ref(0),time=ref(0),playing=ref(false),volu
 const width=ref(38),height=ref(38),busy=ref(''),progress=ref(0),error=ref(''),status=ref('就绪'),panel=ref(''),prefs=ref<any>({recent:[],installed:[]}),hidden=ref<boolean[]>([]),locks=ref<boolean[]>([])
 let retry:(()=>any)|null=null,frames=new Float64Array(),raf=0,saving=0,dirty=ref(false)
 const empty=()=>({words:[] as any[],raw:[] as any[],cuts:[] as any[],mutes:[] as any[],captions:[] as any[],marks:[] as number[]})
-const state=ref(empty()),selection=ref<any[]>([]),matches=ref<any[]>([]),current=ref(-1),points=computed(()=>state.value.marks)
+const state=ref(empty()),selection=ref<any[]>([])
 const nowCaption=computed(()=>state.value.captions.find(s=>time.value>=s.a&&time.value<s.b)?.text)
 function fmt(us:number){const ms=Math.floor(us/1000);return [Math.floor(ms/3600000),Math.floor(ms/60000)%60,Math.floor(ms/1000)%60].map(n=>String(n).padStart(2,'0')).join(':')+'.'+String(ms%1000).padStart(3,'0')}
 function fail(e:any){error.value=String(e.message||e).replace(/^Error invoking remote method 'sg': Error: /,'')}
@@ -34,7 +34,7 @@ async function load(f:string,restore?:any,proxy=false){
  frames=data.frames?new Float64Array(new BigInt64Array(Uint8Array.from(atob(data.frames),c=>c.charCodeAt(0)).buffer).map(x=>x).buffer):new Float64Array()
  if(data.frames)frames=Float64Array.from(new BigInt64Array(frames.buffer) as any,(x:any)=>Number(x))
  media.value={...data,track:t};path.value=f;file.value=restore?.file||'';track.value=t
- state.value=pr?.state||empty();selection.value=[];time.value=pr?.time||0;dirty.value=false;panel.value=''
+ query.value='';playlist=[];state.value=pr?.state||empty();selection.value=[];time.value=pr?.time||0;dirty.value=false;panel.value=''
  await nextTick();settings();await auto()
 }
 function fresh(){if(dirty.value&&!confirm('放弃未保存的更改？'))return;clearTimeout(saving);video.value?.pause();media.value=null;path.value=file.value='';state.value=empty();selection.value=[];time.value=0;dirty.value=false;settings()}
@@ -58,9 +58,9 @@ function startTick(){playing.value=true;cancelAnimationFrame(raf);tick()}
 function tick(){
  const v=video.value;if(!v)return
  time.value=Math.round(v.currentTime*1e6)
- if(!v.paused)raf=requestAnimationFrame(tick)
+ checkPlaylist();if(!v.paused)raf=requestAnimationFrame(tick)
 }
-function toggle(){const v=video.value;if(!v)return;if(v.paused)v.play().catch(fail);else v.pause()}
+function toggle(){const v=video.value;if(!v)return;playlist=[];if(v.paused)v.play().catch(fail);else v.pause()}
 function frame(t:number,dir:number){
  if(!frames.length)return t+dir*10000
  let a=0,b=frames.length
@@ -71,7 +71,8 @@ function step(dir:number){video.value?.pause();seek(frame(time.value,dir))}
 function split(t:number){if(!locks.value.some(Boolean)&&!state.value.marks.includes(t)){state.value.marks.push(t);change()}}
 function key(e:KeyboardEvent){
  const k=e.key.toLowerCase(),cmd=e.metaKey||e.ctrlKey
- if(k==='escape'){panel.value='';selection.value=[];return}
+ if(cmd&&k==='f'){e.preventDefault();searchBox.value?.focus();return}
+ if(k==='escape'){query.value='';panel.value='';selection.value=[];return}
  if(cmd&&k==='o'){e.preventDefault();return open('project')}
  if(cmd&&k==='s'){e.preventDefault();return save(e.shiftKey)}
  if(panel.value||/INPUT|SELECT|TEXTAREA/.test((e.target as HTMLElement)?.tagName))return
@@ -79,15 +80,106 @@ function key(e:KeyboardEvent){
  if(k==='arrowleft'||k==='arrowright')step(k==='arrowleft'?-1:1)
  if(k==='+'||k==='='||k==='-')timeline.value.scale(k==='-'?.5:2)
 }
+import {rows,search,overlap,duration,union,mapping,subtract} from './engine.ts'
+const query=ref(''),searchBox=ref<HTMLInputElement>(),follow=ref(true),filters=ref(false),loop=ref(false),excluded=ref<string[]>([]),tab=ref('转写文本')
+const options=reactive({space:true,punct:false,case:false,regex:false,multi:false,speaker:'',from:'',to:'',live:true})
+const model=ref('Qwen3-ASR-1.7B-8bit'),speakers=ref(false),language=ref('Chinese'),context=ref(.5)
+const wordList=computed(()=>state.value.words),sentences=computed(()=>rows(wordList.value))
+const speakerNames=computed(()=>[...new Set(wordList.value.map(w=>w.speaker).filter(Boolean))])
+const current=ref(-1),searchError=ref('')
+const hits=computed(()=>{try{return search(wordList.value,query.value,options,state.value.cuts)}catch{return null}})
+const matches=computed<any[]>(()=> (hits.value||[]).filter((m:any)=>!excluded.value.includes(m.id)))
+const hitWords=computed(()=>{let s=new Set();for(const m of matches.value)for(let i=m.first;i<=m.last;i++)s.add(i);return s})
+const activeIndex=computed(()=>{const a=wordList.value;let l=0,r=a.length;while(l<r){const m=(l+r)>>1;if(a[m].a<=time.value)l=m+1;else r=m}return l&&a[l-1].b>time.value?l-1:-1})
+const activeRow=computed(()=>sentences.value.find(r=>r.first<=activeIndex.value&&r.last>=activeIndex.value))
+watch(activeRow,r=>{if(r&&follow.value&&playing.value)document.querySelector('#r'+r.first)?.scrollIntoView({block:'nearest'})})
+watch([query,options],()=>{excluded.value=[];selection.value=[];current.value=-1;nextTick(()=>jump(1))},{deep:true})
+const points=computed(()=>[...state.value.marks,...[...wordList.value,...state.value.cuts,...state.value.mutes].flatMap(w=>[w.a,w.b])])
+function jump(step:number){
+ const n=matches.value.length
+ if(!n){current.value=-1;return}
+ current.value=(current.value+step+n)%n
+ const m=matches.value[current.value];seek(m.a);selection.value=[]
+ document.querySelector('[data-word="'+m.first+'"]')?.scrollIntoView({block:'center'})
+}
+function exclude(){const m=matches.value[current.value];if(!m)return;excluded.value.push(m.id);current.value--;jump(1)}
+function wordClass(i:number){
+ const w=wordList.value[i],m=matches.value[current.value]
+ return {hit:hitWords.value.has(i),focus:m&&i>=m.first&&i<=m.last,spoken:i===activeIndex.value,deleted:state.value.cuts.some(c=>overlap(w,c)),quiet:state.value.mutes.some(c=>overlap(w,c)),review:w.review,chosen:selection.value.some(c=>overlap(w,c))}
+}
+function wordSelect(){
+ const s=getSelection();if(!s||s.isCollapsed)return
+ const range=s.getRangeAt(0),start=(range.startContainer.parentElement as HTMLElement)?.dataset.word,end=(range.endContainer.parentElement as HTMLElement)?.dataset.word
+ if(start===undefined||end===undefined)return
+ const first=+start,last=+end
+ selection.value=[{a:wordList.value[first].a,b:wordList.value[last].b,first,last,text:wordList.value.slice(first,last+1).map(w=>w.text).join('')}]
+ seek(selection.value[0].a)
+}
+function choose(row:any){if(selection.value.some(s=>s.a===row.a&&s.b===row.b))selection.value=selection.value.filter(s=>s.a!==row.a||s.b!==row.b);else selection.value=[...selection.value,row]}
+const targets=computed(()=>selection.value.length?selection.value:matches.value[current.value]?[matches.value[current.value]]:[])
+let playlist:any[]=[],clip=0
+function audition(items=targets.value){
+ if(!items.length)return
+ playlist=union(items.map(x=>({a:x.a-context.value*1e6,b:x.b+context.value*1e6})),length.value);clip=0
+ seek(playlist[0].a);video.value?.play().catch(fail)
+}
+function checkPlaylist(){
+ if(!playlist.length)return false
+ if(time.value>=playlist[clip].b){
+ if(++clip>=playlist.length){clip=0;if(!loop.value){playlist=[];video.value?.pause();return true}}
+ seek(playlist[clip].a)
+ }
+ return true
+}
+function recognize(range?:any,corrected?:string){
+ if(state.value.words.length&&!range&&!confirm('重新识别会替换当前工作文本和字幕。保留原始记录和剪辑，继续？'))return
+ panel.value=''
+ run('识别',async()=>{
+ const result=await api.call('asr',{...base(),asr:model.value,speakers:speakers.value,language:language.value||null,...range&&{a:range.a,b:range.b},corrected})
+ if(!result.words.length)throw Error('没有可对齐的文字，请检查音轨')
+ state.value.raw.push({...result,words:undefined,original:result.words.map((w:any)=>({...w})),offset:range?.a||0,model:model.value})
+ state.value.words=range?[...wordList.value.filter(w=>!overlap(w,range)),...result.words].sort((x,y)=>x.a-y.a):result.words
+ state.value.captions=[];tab.value='转写文本';change()
+ })
+}
+const edit=ref<any>({})
+function editRow(row:any){edit.value={...row,oldSpeaker:row.speaker,all:false,begin:row.a/1e6,end:row.b/1e6};panel.value='编辑转写'}
+function correct(){
+ const e=edit.value,original=wordList.value.slice(e.first,e.last+1)
+ const a=Math.round(e.begin*1e6),b=Math.round(e.end*1e6)
+ if(!e.text.trim()||a<0||b<=a||b>length.value)return fail('请检查文字和时间')
+ if(e.all)for(const w of wordList.value)if(w.speaker===e.oldSpeaker)w.speaker=e.speaker
+ const same=original.map(w=>w.text).join('').length===e.text.length&&a===e.a&&b===e.b
+ if(same){let n=0;for(const w of original){w.speaker=e.speaker;w.text=e.text.slice(n,n+w.text.length);n+=w.text.length}}
+ else wordList.value.splice(e.first,e.last-e.first+1,{text:e.text,a,b,speaker:e.speaker,review:true})
+ state.value.words.sort((x,y)=>x.a-y.a);change();panel.value=''
+}
+
+function hasSelection(){return !getSelection()?.isCollapsed}
 </script>
 <template>
 <main @dragover.prevent @drop.prevent="open('drop',$event.dataTransfer?.files[0])">
 <header><div class="logo"><AudioLines/>声隙</div><span class="sep"/><button title="新建项目" @click="fresh"><FilePlus2/></button><button title="打开项目 ⌘O" @click="open('project')"><FolderOpen/></button><button title="最近打开" @click="panel='最近打开'"><History/></button><button @click="open()"><Import/>导入媒体</button><button @click="save()" :disabled="!media" title="保存 ⌘S · 另存为 ⇧⌘S"><Save/></button><i/><strong>{{file.split('/').pop()||meta?.name||'未命名项目'}}</strong><small>{{dirty?'已自动暂存':file?'已保存':''}}</small><i/>
-<!-- actions -->
+<button :disabled="!meta?.audio.length||!!busy" @click="recognize()"><Mic/>语音识别</button><!-- actions -->
 <button title="项目与设置" @click="panel='设置'"><Settings/></button></header>
 <article><aside :style="{width:width+'%'}">
-<!-- text -->
-<div class="tools"><b>转写文本</b></div><div class="empty"><AudioLines/><b>转写文本</b>导入音视频即可开始</div>
+<div class="tools tabs"><button v-for="name in ['转写文本']" :class="{selected:tab===name}" @click="tab=name">{{name}}</button><i/><button title="查看原始识别" :disabled="!state.raw.length" @click="panel='原始记录'"><FileText/></button><button :class="{on:follow}" title="跟随播放" @click="follow=!follow"><LocateFixed/></button></div>
+<div class="finder"><Search/><input ref="searchBox" v-model="query" placeholder="搜索转写文本　⌘ F" @keydown.enter.prevent="jump($event.shiftKey?-1:1)"><small>{{hits===null?'正则错误':(matches.length?current+1:0)+' / '+matches.length}}</small><button title="上一项" @click="jump(-1)"><ChevronUp/></button><button title="下一项" @click="jump(1)"><ChevronDown/></button><button title="清除搜索" @click="query=''"><X/></button><button :class="{on:filters}" title="搜索选项" @click="filters=!filters"><ListFilter/></button></div>
+<div class="filters" v-if="filters">
+<label><input type="checkbox" v-model="options.punct">忽略标点</label><label><input type="checkbox" v-model="options.space">忽略空格</label><label><input type="checkbox" v-model="options.case">区分大小写</label><label><input type="checkbox" v-model="options.live">仅未删</label>
+<label><input type="checkbox" v-model="options.regex" @change="options.multi=false">正则</label><label><input type="checkbox" v-model="options.multi" @change="options.regex=false">多关键词</label>
+<textarea v-if="options.multi" v-model="query" placeholder="每行一个关键词"></textarea>
+<select v-model="options.speaker"><option value="">所有人</option><option v-for="s in speakerNames">{{s}}</option></select>
+<input type="number" placeholder="起始秒" v-model="options.from"><input type="number" placeholder="结束秒" v-model="options.to">
+</div>
+<div class="tools compact" v-if="matches.length"><button @click="selection=[...matches]">全选命中</button><button @click="selection=matches.filter(m=>!selection.some(s=>s.id===m.id))">反选</button><button @click="exclude">排除本项</button><button @click="audition(matches)">连续试听</button></div>
+<div v-if="!wordList.length" class="empty"><AudioLines/><b>{{media?'从声音生成文字':'转写文本'}}</b><span>{{media?'本地识别并按字词对齐':'导入音视频即可开始'}}</span><button v-if="media" class="primary" :disabled="!!busy||!meta.audio.length" @click="recognize()"><Mic/>开始识别</button></div>
+<div v-else class="list" @mouseup="wordSelect">
+<section v-for="r in sentences" :key="r.first" :id="'r'+r.first" class="sentence" :class="{reading:activeRow===r}">
+<div class="row"><input type="checkbox" :checked="selection.some(s=>s.a===r.a&&s.b===r.b)" @change="choose(r)"><button @click="seek(r.a)"><span class="who">{{r.speaker?'说话人 '+r.speaker:'未分配'}}</span><code>{{fmt(r.a)}}</code></button><i/><button title="试听本句" @click="audition([r])"><Headphones/></button><button title="纠正转写" @click="editRow(r)"><Pencil/></button></div>
+<p><span v-for="n in r.last-r.first+1" :data-word="r.first+n-1" :class="wordClass(r.first+n-1)" @click="!hasSelection()&&seek(wordList[r.first+n-1].a)">{{wordList[r.first+n-1].text}}</span></p>
+</section></div>
+<div class="tools compact"><button title="全选" @click="selection=[...sentences]"><CheckSquare/></button><button title="清空选区" @click="selection=[]"><Square/></button><button :class="{on:loop}" @click="loop=!loop" title="循环试听"><Repeat2/></button><button :disabled="!targets.length" @click="audition()"><Play/>试听</button><!-- edits --></div>
 </aside><div class="resize" @pointerdown="resize(true,$event)"></div>
 <section class="preview"><div class="tools"><b>预览</b><small v-if="meta">{{meta.video?meta.video.width+' × '+meta.video.height+'　'+meta.fps.toFixed(2)+' fps'+(meta.vfr?' · VFR':''):'音频'}} {{media.proxy?' · 代理':''}}</small><i/><select v-model="scale" title="画面缩放"><option v-for="n in [1,1.5,2,.5]" :value="n">{{n===1?'适应':n*100+'%'}}</option></select></div>
 <div class="screen" ref="viewer" @dblclick="viewer?.requestFullscreen()" @click="toggle">
@@ -103,7 +195,15 @@ function key(e:KeyboardEvent){
 <footer><span class="dot"/>{{busy||status}}<template v-if="busy"><progress :value="progress||undefined" max="1"/><button @click="api.call('cancel')">取消</button></template><i/><small>本地处理</small><span class="sep"/>SoundGap 0.1</footer>
 <div class="shade" v-if="panel" @click.self="panel=''"><section class="dialog"><div class="tools"><b>{{panel}}</b><i/><button @click="panel=''"><X/></button></div>
 <template v-if="panel==='最近打开'"><button v-if="prefs.recovery" @click="open('recover')">恢复自动暂存</button><button v-for="p in prefs.recent" @click="open('recent',{path:p})">{{p.split('/').pop()}}</button></template>
-<template v-if="panel==='设置'"><p>模型目录 {{prefs.models}}</p></template>
+<template v-if="panel==='原始记录'"><p v-for="record in state.raw">{{record.model}} · {{record.unaligned.length}} 个零时长单位<br>{{record.raw.map((s:any)=>s.text).join(' / ')}}</p></template>
+<template v-if="panel==='编辑转写'"><textarea v-model="edit.text" rows="4"></textarea>
+<label>说话人 <input v-model="edit.speaker" placeholder="输入名称或 A+B"></label><label><input type="checkbox" v-model="edit.all">同时更新同一说话人</label>
+<div class="row">时间（秒）<input type="number" v-model="edit.begin" step=".01">至<input type="number" v-model="edit.end" step=".01"></div>
+<small>改动长度或时间后整句标记为待核对。原始识别保留。已有字幕需重新生成。</small>
+<div class="row"><button @click="recognize(edit)">局部重识别</button><button @click="recognize(edit,edit.text)">重新对齐</button><i/><button class="primary" @click="correct">保存文字</button></div></template>
+<template v-if="panel==='设置'"><label>语音识别 <select v-model="model"><option v-for="m in ['Qwen3-ASR-1.7B-8bit','Qwen3-ASR-0.6B-8bit']">{{m}}</option></select></label>
+<label><input type="checkbox" v-model="speakers">启用说话人区分 · Sortformer</label>
+<label>试听前后各 <input type="number" min="0" max="5" step=".1" v-model="context"> 秒</label><p>模型目录 {{prefs.models}}</p></template>
 </section></div>
 <div class="error" v-if="error">{{error}}<button v-if="retry" @click="retry?.()">重试</button><button @click="error=''"><X/></button></div>
 </main>
