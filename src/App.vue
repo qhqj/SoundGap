@@ -9,7 +9,6 @@ const width=ref(38),height=ref(38),busy=ref(''),progress=ref(0),error=ref(''),st
 let retry:(()=>any)|null=null,frames=new Float64Array(),raf=0,saving=0,dirty=ref(false)
 const empty=()=>({words:[] as any[],raw:[] as any[],cuts:[] as any[],mutes:[] as any[],captions:[] as any[],marks:[] as number[]})
 const state=ref(empty()),selection=ref<any[]>([])
-const nowCaption=computed(()=>state.value.captions.find(s=>time.value>=s.a&&time.value<s.b)?.text)
 function fmt(us:number){const ms=Math.floor(us/1000);return [Math.floor(ms/3600000),Math.floor(ms/60000)%60,Math.floor(ms/1000)%60].map(n=>String(n).padStart(2,'0')).join(':')+'.'+String(ms%1000).padStart(3,'0')}
 function fail(e:any){error.value=String(e.message||e).replace(/^Error invoking remote method 'sg': Error: /,'')}
 async function run(name:string,fn:()=>Promise<any>){
@@ -18,10 +17,10 @@ async function run(name:string,fn:()=>Promise<any>){
  try{await fn();status.value=name+'完成'}catch(e){fail(e);retry=()=>run(name,fn)}finally{busy.value='';progress.value=0}
 }
 const settings=async()=>prefs.value=await api.call('settings')
-onMounted(()=>{settings();api.listen(d=>{busy.value=d.stage;progress.value=d.progress});window.addEventListener('keydown',key)})
+onMounted(()=>{settings().then(loadPreferences);api.listen(d=>{busy.value=d.stage;progress.value=d.progress});window.addEventListener('keydown',key)})
 onBeforeUnmount(()=>{cancelAnimationFrame(raf);window.removeEventListener('keydown',key)})
 const base=()=>({path:path.value,track:track.value,fingerprint:meta.value?.fingerprint})
-function project(){return {...base(),version:1,history:undoList.value.slice(-3),dict:dict.value,plans:plans.value,disabled:disabled.value,meta:meta.value,state:state.value,time:time.value}}
+function project(){return {...base(),version:1,style,cueOptions,history:undoList.value.slice(-3),dict:dict.value,plans:plans.value,disabled:disabled.value,meta:meta.value,state:state.value,time:time.value}}
 function change(){remember();dirty.value=true;clearTimeout(saving);saving=window.setTimeout(auto,550)}
 async function auto(){if(media.value)await api.call('auto',{project:project()}).catch(fail)}
 async function save(as=false){if(!media.value)return;try{const f=await api.call('save',{file:as?'':file.value,project:project()});if(f){file.value=f;dirty.value=false;status.value='项目已保存';settings()}}catch(e){fail(e)}}
@@ -34,7 +33,7 @@ async function load(f:string,restore?:any,proxy=false){
  frames=data.frames?new Float64Array(new BigInt64Array(Uint8Array.from(atob(data.frames),c=>c.charCodeAt(0)).buffer).map(x=>x).buffer):new Float64Array()
  if(data.frames)frames=Float64Array.from(new BigInt64Array(frames.buffer) as any,(x:any)=>Number(x))
  media.value={...data,track:t};path.value=f;file.value=restore?.file||'';track.value=t
- query.value='';playlist=[];state.value=pr?.state||empty();last=snapshot();undoList.value=pr?.history||[];redoList.value=[];if(pr?.dict)dict.value=pr.dict;plans.value=pr?.plans||{};disabled.value=pr?.disabled||[];ignored.value=[];pauses.value=[];selection.value=[];time.value=pr?.time||0;dirty.value=false;panel.value=''
+ query.value='';playlist=[];state.value=pr?.state||empty();Object.assign(style,pr?.style);Object.assign(cueOptions,pr?.cueOptions);last=snapshot();undoList.value=pr?.history||[];redoList.value=[];if(pr?.dict)dict.value=pr.dict;plans.value=pr?.plans||{};disabled.value=pr?.disabled||[];ignored.value=[];pauses.value=[];selection.value=[];time.value=pr?.time||0;dirty.value=false;panel.value=''
  await nextTick();settings();await auto()
 }
 function fresh(){if(dirty.value&&!confirm('放弃未保存的更改？'))return;clearTimeout(saving);video.value?.pause();media.value=null;path.value=file.value='';state.value=empty();last=snapshot();undoList.value=[];redoList.value=[];pauses.value=[];selection.value=[];time.value=0;dirty.value=false;settings()}
@@ -242,14 +241,102 @@ async function importWords(){try{const d=await api.call('dictionary');if(d)dict.
 watch(tab,()=>{selection.value=[];query.value='';filters.value=false})
 watch(kind,()=>{selection.value=[];ignored.value=[]})
 function copyTime(){navigator.clipboard.writeText(fmt(time.value)).catch(fail)}
+import {projectCues,jobsFor} from './engine.ts'
+const style=reactive({font:'PingFang SC',size:42,color:'#ffffff',edge:'#000000',stroke:2,bold:false,margin:45,background:false})
+const cueOptions=reactive({limit:22,max:6,punct:true,names:false,fillers:true})
+const out=reactive({ext:'mp4',sub:'none',hw:true,codec:'h264',width:0,fps:0,bitrate:6,crf:19,audioRate:192,mode:'整个项目'})
+const captions=computed(()=>projectCues(state.value.captions,length.value,state.value.cuts))
+const timelineCues=computed(()=>captions.value.map(c=>({...c.origin,text:c.text})))
+const nowCaption=computed(()=> (edited.value?timelineCues.value:state.value.captions).find(s=>time.value>=s.a&&time.value<s.b)?.text)
+const videoOut=computed(()=>['mp4','mov','mkv'].includes(out.ext))
+const replaceText=ref(''),replacement=ref('')
+function generate(){
+ if(!wordList.value.length)return fail('请先完成语音识别')
+ if(locks.value[0])return fail('字幕轨已锁定')
+ if(state.value.captions.length&&!confirm('重新生成将替换现有字幕，包括手动修改。继续？'))return
+ const words=wordList.value.filter(w=>cueOptions.fillers||!/^[嗯啊哦呃额]+[，。！？]*$/.test(w.text)).map(w=>({...w,text:cueOptions.punct?w.text:w.text.replace(/\p{P}/gu,'')}))
+ state.value.captions=rows(words,cueOptions.limit,cueOptions.max*1e6).map(r=>{
+ const prefix=cueOptions.names&&r.speaker?r.speaker+'　':''
+ return {...r,prefix,text:prefix+r.text,tokens:words.slice(r.first,r.last+1)}
+ })
+ change();tab.value='字幕';panel.value=''
+}
+function updateCue(c:any,text:string){if(locks.value[0])return;c.text=text;delete c.tokens;change()}
+function timing(c:any,k:'a'|'b',n:number){
+ if(locks.value[0])return
+ const t=Math.round(n*1e6)
+ if(t>=0&&t<=length.value&&(k==='a'?t<c.b:t>c.a)){c[k]=t;change()}
+}
+function splitCue(c:any,merge=false){
+ const arr=state.value.captions,i=arr.indexOf(c),n=arr[i+1]
+ if(locks.value[0])return
+ if(merge&&n)arr.splice(i,2,{a:c.a,b:n.b,text:c.text+n.text})
+ else if(!merge){
+ const t=time.value
+ if(t<=c.a||t>=c.b)return fail('请将播放头置于字幕内')
+ let k=c.tokens?.filter((w:any)=>w.a<t).map((w:any)=>w.text).join('').length
+ if(!k||k>=c.text.length)k=Math.ceil(c.text.length/2)
+ if(k>=c.text.length)return
+ arr.splice(i,1,{a:c.a,b:t,text:c.text.slice(0,k)},{a:t,b:c.b,text:c.text.slice(k)})
+ }
+ change()
+}
+function exportPanel(selected=false){
+ out.mode=selected?'合并选区':'整个项目'
+ if(!meta.value?.video)out.ext='wav'
+ if(!captions.value.length)out.sub='none'
+ panel.value='导出'
+}
+const exported=ref('')
+function render(){
+ if(out.mode!=='整个项目'&&!targets.value.length)return fail('尚未选择片段')
+ const jobs=jobsFor(length.value,state.value.cuts,out.mode==='整个项目'?[]:targets.value,state.value.captions,out.mode==='分别导出')
+ if(!jobs.length)return fail('没有可用片段')
+ panel.value=''
+ run('导出',async()=>{
+ const files=await api.call('export',{...base(),...out,jobs,mutes:state.value.mutes,style})
+ if(files)exported.value=files.join('\n')
+ })
+}
+const types=['Qwen3-ASR-0.6B-8bit','Qwen3-ASR-1.7B-8bit','Qwen3-ForcedAligner-0.6B-8bit','diar_streaming_sortformer_4spk-v2.1-fp16','silero-vad-v6']
+function download(name:string){run('下载',async()=>{await api.call('download',{name});await settings()})}
+async function configure(key:string){try{prefs.value=await api.call('configure',{key})}catch(e){fail(e)}}
+async function applySettings(){
+ await api.call('configure',{prefs:{model:model.value,speakers:speakers.value,context:context.value,language:language.value,dict:dict.value,plans:plans.value,style,hw:out.hw}})
+ panel.value=''
+}
+function loadPreferences(){
+ const o=prefs.value.options||{}
+ model.value=o.model||(prefs.value.installed.includes(types[1])?types[1]:types[0])
+ context.value=o.context??.5;speakers.value=o.speakers??false;language.value=o.language??'Chinese'
+ if(o.dict)dict.value=o.dict
+ if(o.plans)plans.value=o.plans
+ Object.assign(style,o.style);out.hw=o.hw??true
+}
+function switchTrack(t:number){
+ if(t===track.value)return
+ if(!confirm('切换音轨会清空当前转写、字幕和剪辑。继续？'))return
+ run('切换音轨',()=>load(path.value,{project:{track:t,meta:meta.value}}))
+}
+function clearCache(){if(confirm('将声隙预览缓存移到废纸篓？建议先关闭项目。'))api.call('clear').catch(fail)}
 </script>
 <template>
 <main @dragover.prevent @drop.prevent="open('drop',$event.dataTransfer?.files[0])">
 <header><div class="logo"><AudioLines/>声隙</div><span class="sep"/><button title="新建项目" @click="fresh"><FilePlus2/></button><button title="打开项目 ⌘O" @click="open('project')"><FolderOpen/></button><button title="最近打开" @click="panel='最近打开'"><History/></button><button @click="open()"><Import/>导入媒体</button><button @click="save()" :disabled="!media" title="保存 ⌘S · 另存为 ⇧⌘S"><Save/></button><i/><button title="撤销" :disabled="!undoList.length" @click="historyMove(false)"><Undo2/></button><button title="重做" :disabled="!redoList.length" @click="historyMove(true)"><Redo2/></button><strong>{{file.split('/').pop()||meta?.name||'未命名项目'}}</strong><small>{{dirty?'已自动暂存':file?'已保存':''}}</small><i/>
-<button :disabled="!meta?.audio.length||!!busy" @click="recognize()"><Mic/>语音识别</button><!-- actions -->
+<button :disabled="!meta?.audio.length||!!busy" @click="recognize()"><Mic/>语音识别</button><button :disabled="!wordList.length" @click="generate"><Subtitles/>生成字幕</button><button class="primary" :disabled="!media||!!busy" @click="exportPanel()"><Upload/>导出</button>
 <button title="项目与设置" @click="panel='设置'"><Settings/></button></header>
 <article><aside :style="{width:width+'%'}">
-<div class="tools tabs"><button v-for="name in ['转写文本','智能清理']" :class="{selected:tab===name}" @click="tab=name">{{name}}</button><i/><button title="查看原始识别" :disabled="!state.raw.length" @click="panel='原始记录'"><FileText/></button><button :class="{on:follow}" title="跟随播放" @click="follow=!follow"><LocateFixed/></button></div>
+<div class="tools tabs"><button v-for="name in ['转写文本','字幕','智能清理']" :class="{selected:tab===name}" @click="tab=name">{{name}}</button><i/><button title="查看原始识别" :disabled="!state.raw.length" @click="panel='原始记录'"><FileText/></button><button :class="{on:follow}" title="跟随播放" @click="follow=!follow"><LocateFixed/></button></div>
+<template v-if="tab==='字幕'">
+<div class="tools compact"><button @click="generate" :disabled="!wordList.length">生成字幕</button><button @click="panel='字幕设置'">样式与断句</button><small>{{captions.length}} 条 · 剪辑后时间</small><i/><button @click="exportPanel();out.ext='srt'"><Download/>导出字幕</button></div>
+<div class="filters" v-if="captions.length"><input style="flex:1" v-model="replaceText" placeholder="查找"><input style="flex:1" v-model="replacement" placeholder="替换为"><button :disabled="!replaceText" @click="captions.filter(c=>c.text.includes(replaceText)).forEach(c=>updateCue(c.origin,c.text.replaceAll(replaceText,replacement)))">全部替换</button></div>
+<div class="list">
+<div class="empty" v-if="!captions.length" style="padding:40px">使用已有识别结果生成字幕</div>
+<div class="cue" v-for="(c,i) in captions" :class="{reading:time>=c.origin.a&&time<c.origin.b}">
+<div class="row"><button @click="seek(c.origin.a)"><code>{{fmt(c.a)}} — {{fmt(c.b)}}</code></button><i/><button @click="splitCue(c.origin)">拆分</button><button @click="splitCue(c.origin,true)" :disabled="i+1===captions.length">合并</button></div>
+<textarea rows="2" :disabled="locks[0]" :value="c.text" @change="updateCue(c.origin,($event.target as HTMLTextAreaElement).value)"></textarea>
+<div class="row"><small>源秒</small><input v-for="k in (['a','b'] as const)" type="number" step=".01" :value="c.origin[k]/1e6" @change="timing(c.origin,k,+($event.target as HTMLInputElement).value)"><button @click="selection=[c.origin];seek(c.origin.a)">选取</button><button @click="audition([c.origin])">试听</button></div>
+</div></div></template>
 <template v-if="tab==='智能清理'">
 <div class="tools"><button v-for="k in ['语气词','停顿']" :class="{on:kind===k}" @click="kind=k">{{k}}</button><i/><button v-if="kind==='语气词'" @click="panel='清理词库'">词库与方案</button><button v-else class="primary" @click="detect" :disabled="!media||!!busy">检测停顿</button></div>
 <div class="filters" v-if="kind==='停顿'"><label>阈值 dB <input type="number" v-model="threshold"></label><label>最短秒 <input type="number" min=".1" step=".1" v-model="minimum"></label><label>保护秒 <input type="number" min="0" step=".01" v-model="protect"></label><label><input type="checkbox" v-model="vad">Silero VAD</label><label><input type="checkbox" v-model="region">仅选区</label></div>
@@ -276,19 +363,19 @@ function copyTime(){navigator.clipboard.writeText(fmt(time.value)).catch(fail)}
 <div class="row"><input type="checkbox" :checked="selection.some(s=>s.a===r.a&&s.b===r.b)" @change="choose(r)"><button @click="seek(r.a)"><span class="who">{{r.speaker?'说话人 '+r.speaker:'未分配'}}</span><code>{{fmt(r.a)}}</code></button><i/><button title="试听本句" @click="audition([r])"><Headphones/></button><button title="纠正转写" @click="editRow(r)"><Pencil/></button></div>
 <p><span v-for="n in r.last-r.first+1" :data-word="r.first+n-1" :class="wordClass(r.first+n-1)" @click="!hasSelection()&&seek(wordList[r.first+n-1].a)">{{wordList[r.first+n-1].text}}</span></p>
 </section></div>
-</template><div class="tools compact"><button title="全选" @click="selection=tab==='智能清理'?[...available]:[...sentences]"><CheckSquare/></button><button title="清空选区" @click="selection=[]"><Square/></button><button :class="{on:loop}" @click="loop=!loop" title="循环试听"><Repeat2/></button><button :disabled="!targets.length" @click="audition()"><Play/>试听</button><button :disabled="!targets.length" @click="apply('删除')"><Trash2/>删除</button><button :disabled="!targets.length" @click="apply('静音')">静音</button><button :disabled="!targets.length" @click="apply('仅保留')">仅保留</button><button :disabled="!targets.length" @click="apply('恢复')">恢复</button><!-- edits --></div>
+</template><div class="tools compact"><button title="全选" @click="selection=tab==='智能清理'?[...available]:[...sentences]"><CheckSquare/></button><button title="清空选区" @click="selection=[]"><Square/></button><button :class="{on:loop}" @click="loop=!loop" title="循环试听"><Repeat2/></button><button :disabled="!targets.length" @click="audition()"><Play/>试听</button><button :disabled="!targets.length" @click="apply('删除')"><Trash2/>删除</button><button :disabled="!targets.length" @click="apply('静音')">静音</button><button :disabled="!targets.length" @click="apply('仅保留')">仅保留</button><button :disabled="!targets.length" @click="apply('恢复')">恢复</button><button title="导出选中" :disabled="!targets.length" @click="exportPanel(true)"><Download/></button></div>
 </aside><div class="resize" @pointerdown="resize(true,$event)"></div>
 <section class="preview"><div class="tools"><button @click="edited=!edited" :class="{on:edited}">{{edited?'剪辑预览':'原始素材'}}</button><code>{{fmt(edited?map.output(time):time)}} / {{fmt(edited?map.total:length)}}</code><small v-if="meta">{{meta.video?meta.video.width+' × '+meta.video.height+'　'+meta.fps.toFixed(2)+' fps'+(meta.vfr?' · VFR':''):'音频'}} {{media.proxy?' · 代理':''}}</small><i/><select v-model="scale" title="画面缩放"><option v-for="n in [1,1.5,2,.5]" :value="n">{{n===1?'适应':n*100+'%'}}</option></select></div>
 <div class="screen" ref="viewer" @dblclick="viewer?.requestFullscreen()" @click="toggle">
 <template v-if="media"><video ref="video" :src="media.src" :volume="volume" :muted="muted||silent" :playbackRate="speed" :style="{transform:'scale('+scale+')',opacity:hidden[1]?0:1}" @loadedmetadata="seek(time)" @error="proxy" @play="startTick" @pause="playing=false" @ended="playing=false"/>
-<div v-if="!meta.video" class="empty"><Music2/><b>{{meta.name}}</b>{{fmt(time)}}</div><div v-if="nowCaption&&!hidden[0]" class="caption">{{nowCaption}}</div></template>
+<div v-if="!meta.video" class="empty"><Music2/><b>{{meta.name}}</b>{{fmt(time)}}</div><div v-if="nowCaption&&!hidden[0]" class="caption" :style="{fontFamily:style.font,fontSize:style.size/7.2+'cqh',color:style.color,fontWeight:style.bold?700:400,bottom:style.margin/7.2+'%',background:style.background?style.edge:'transparent',WebkitTextStroke:style.stroke/7.2+'cqh '+style.edge}">{{nowCaption}}</div></template>
 <div v-else class="empty"><Import/><b>拖入音频或视频</b><button class="primary" @click.stop="open()">选择本地文件</button></div>
 </div>
 <div class="transport"><code>{{fmt(time)}}</code><input type="range" :max="length" min="0" step="1000" :value="time" @input="seek(+($event.target as HTMLInputElement).value)"><code>{{fmt(length)}}</code></div>
 <div class="tools controls"><select v-model="speed"><option v-for="n in [.5,.75,1,1.25,1.5,2]" :value="n">{{n}}×</option></select><i/><button title="后退 5 秒" @click="seek(time-5e6)"><RotateCcw/></button><button title="上一帧" @click="step(-1)"><StepBack/></button><button title="播放或暂停" @click="toggle" class="play"><component :is="playing?Pause:Play"/></button><button title="下一帧" @click="step(1)"><StepForward/></button><button title="前进 5 秒" @click="seek(time+5e6)"><RotateCw/></button><i/><button title="静音" @click="muted=!muted"><component :is="muted?VolumeX:Volume2"/></button><input type="range" min="0" max="1" step=".01" v-model.number="volume"><button title="全屏" @click="viewer?.requestFullscreen()"><Maximize/></button></div>
 </section></article>
 <div class="resize horizontal" @pointerdown="resize(false,$event)"></div>
-<Timeline ref="timeline" :style="{height:height+'vh'}" :length="length" :time="time" :media="media" :selection="selection"  :matches="tab==='智能清理'?available:matches" :current="current" :cuts="state.cuts" :mutes="state.mutes" :captions="state.captions" :marks="state.marks" :snapPoints="points" :muted="muted" @seek="seek" @select="selection=$event" @split="split" @mute="muted=!muted" @lock="locks=$event" @visibility="hidden=$event" @visible="visible"><button title="选中播放头所在分段" @click="splitAt(time)">选片段</button><button title="复制源时间码" @click="copyTime"><Bookmark/></button><small>{{selection.length?fmt(selection[0].a)+' – '+fmt(selection[0].b):''}}</small><template v-if="targets.length"><small>{{(duration(targets)/1e6).toFixed(3)}} s</small><button @click="panel='调整选区'">微调</button></template></Timeline>
+<Timeline ref="timeline" :style="{height:height+'vh'}" :length="length" :time="time" :media="media" :selection="selection"  :matches="tab==='智能清理'?available:matches" :current="current" :cuts="state.cuts" :mutes="state.mutes" :captions="timelineCues" :marks="state.marks" :snapPoints="points" :muted="muted" @seek="seek" @select="selection=$event" @split="split" @mute="muted=!muted" @lock="locks=$event" @visibility="hidden=$event" @visible="visible"><button title="选中播放头所在分段" @click="splitAt(time)">选片段</button><button title="复制源时间码" @click="copyTime"><Bookmark/></button><small>{{selection.length?fmt(selection[0].a)+' – '+fmt(selection[0].b):''}}</small><template v-if="targets.length"><small>{{(duration(targets)/1e6).toFixed(3)}} s</small><button @click="panel='调整选区'">微调</button></template></Timeline>
 <footer><span class="dot"/>{{busy||status}}<template v-if="busy"><progress :value="progress||undefined" max="1"/><button @click="api.call('cancel')">取消</button></template><i/><small>本地处理</small><span class="sep"/>SoundGap 0.1</footer>
 <div class="shade" v-if="panel" @click.self="panel=''"><section class="dialog"><div class="tools"><b>{{panel}}</b><i/><button @click="panel=''"><X/></button></div>
 <template v-if="panel==='最近打开'"><button v-if="prefs.recovery" @click="open('recover')">恢复自动暂存</button><button v-for="p in prefs.recent" @click="open('recent',{path:p})">{{p.split('/').pop()}}</button></template>
@@ -302,9 +389,30 @@ function copyTime(){navigator.clipboard.writeText(fmt(time.value)).catch(fail)}
 <div class="row">时间（秒）<input type="number" v-model="edit.begin" step=".01">至<input type="number" v-model="edit.end" step=".01"></div>
 <small>改动长度或时间后整句标记为待核对。原始识别保留。已有字幕需重新生成。</small>
 <div class="row"><button @click="recognize(edit)">局部重识别</button><button @click="recognize(edit,edit.text)">重新对齐</button><i/><button class="primary" @click="correct">保存文字</button></div></template>
+<template v-if="panel==='字幕设置'">
+<div class="row"><button v-for="(preset,i) in ['白字黑边','黑底白字','会议字幕','短视频字幕']" @click="Object.assign(style,{size:[42,42,34,58][i],color:i===3?'#ffdb69':'#ffffff',edge:'#000000',bold:i===3,background:i===1,stroke:i===1?5:2,margin:i===3?100:45});change()">{{preset}}</button></div>
+<div class="row">字体<input v-model="style.font">字号<input type="number" v-model="style.size" min="12" max="120"><label><input type="checkbox" v-model="style.bold">加粗</label></div>
+<div class="row">字色<input type="color" v-model="style.color">描边<input type="color" v-model="style.edge">宽度<input type="number" min="0" max="10" v-model="style.stroke">底边距<input type="number" v-model="style.margin"></div>
+<div class="row">每条最多 <input type="number" min="4" max="80" v-model="cueOptions.limit"> 字 <input type="number" min="1" max="20" v-model="cueOptions.max"> 秒</div>
+<div class="row"><label><input type="checkbox" v-model="cueOptions.punct">保留标点</label><label><input type="checkbox" v-model="cueOptions.names">显示说话人</label><label><input type="checkbox" v-model="cueOptions.fillers">保留语气词</label></div>
+<small>断句选项在下次生成时生效。样式适用于 ASS 和硬字幕，预览为近似效果。</small>
+<div class="row"><button @click="generate">重新生成</button><i/><button class="primary" @click="change();applySettings()">保存样式</button></div></template>
+<template v-if="panel==='导出'">
+<div class="row">导出范围<select v-model="out.mode"><option>整个项目</option><option>合并选区</option><option>分别导出</option></select>格式<select v-model="out.ext"><option v-for="x in ['mp4','mov','mkv','wav','mp3','aac','flac','srt','ass','vtt','txt']">{{x}}</option></select></div>
+<template v-if="videoOut"><div class="row">视频<select v-model="out.codec"><option value="h264">H.264</option><option value="hevc">H.265</option></select><label><input type="checkbox" v-model="out.hw">VideoToolbox · 失败转软件</label></div>
+<div class="row">宽度<select v-model="out.width"><option :value="0">原始</option><option v-for="n in [3840,1920,1280,960]" :value="n">{{n}}</option></select>帧率<select v-model="out.fps"><option :value="0">源 PTS</option><option v-for="n in [23.976,24,25,29.97,30,50,59.94,60]" :value="n">{{n}}</option></select></div>
+<div class="row">硬件 Mbps<input type="number" min="1" v-model="out.bitrate">软件 CRF<input type="number" min="0" max="51" v-model="out.crf"></div>
+<div class="row">字幕<select v-model="out.sub"><option value="none">不含字幕</option><option value="hard">压制硬字幕</option><option value="soft">封装软字幕</option></select><small>软字幕不保留 ASS 样式</small></div></template>
+<label v-if="videoOut||['aac','mp3'].includes(out.ext)">音频 kbps <input type="number" min="32" max="320" v-model="out.audioRate"></label>
+<small>从原素材重新编码。已有文件不会被覆盖。分别导出按源顺序追加 _001 等编号。</small><button class="primary" @click="render">选择位置并导出</button></template>
 <template v-if="panel==='设置'"><label>语音识别 <select v-model="model"><option v-for="m in ['Qwen3-ASR-1.7B-8bit','Qwen3-ASR-0.6B-8bit']">{{m}}</option></select></label>
 <label><input type="checkbox" v-model="speakers">启用说话人区分 · Sortformer</label>
-<label>试听前后各 <input type="number" min="0" max="5" step=".1" v-model="context"> 秒</label><p>模型目录 {{prefs.models}}</p></template>
+<label>试听前后各 <input type="number" min="0" max="5" step=".1" v-model="context"> 秒</label><label>语言 <select v-model="language"><option value="Chinese">中文与中英混合</option><option value="English">英语</option><option value="">自动识别</option></select></label>
+<label v-if="meta?.audio.length">音轨 <select :value="track" @change="switchTrack(+($event.target as HTMLSelectElement).value)"><option v-for="(a,n) in meta.audio" :value="n">{{Number(n)+1}} · {{a.codec_name}} · {{a.sample_rate}} Hz · {{a.channels}} 声道</option></select></label>
+<small>MLX · Metal　任务完成后自动释放模型</small>
+<div class="row" v-for="m in types">{{m}}<i/><small v-if="prefs.installed.includes(m)">已安装</small><button v-else @click="download(m)" :disabled="!!busy">下载</button></div>
+<div class="row" v-for="(label,k) in {models:'模型',cache:'缓存',temp:'临时'}"><button @click="configure(k)"><Folder/>{{label}}</button><small style="word-break:break-all">{{prefs[k]}}</small></div>
+<div class="row"><button @click="clearCache">清理预览缓存</button><button @click="save(true)">项目另存为</button><i/><button class="primary" @click="applySettings">保存设置</button></div></template>
 </section></div>
 <div class="error" v-if="error">{{error}}<button v-if="retry" @click="retry?.()">重试</button><button @click="error=''"><X/></button></div>
 </main>

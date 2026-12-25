@@ -1,6 +1,7 @@
 import { _electron as electron } from 'playwright-core'
 import assert from 'node:assert/strict'
 import path from 'node:path'
+import fs from 'node:fs'
 const app=await electron.launch({args:['.'],timeout:20000})
 try {
 const page=await app.firstWindow()
@@ -39,5 +40,41 @@ if(await page.locator('.error').count())throw Error(await page.locator('.error')
 console.log('pauses',await page.locator('.candidate').count())
 await page.getByText('转写文本',{exact:true}).first().click()
 await page.locator('.finder input').fill('嗯')
+await page.getByText('生成字幕',{exact:true}).click()
+await page.waitForSelector('.cue')
+const saved=path.resolve('.local/run-'+Date.now())
+await app.evaluate(({dialog,shell},saved)=>{
+ dialog.showSaveDialog=async(_win,opts)=>({filePath:saved+'.'+opts.filters[0].extensions[0]})
+ shell.showItemInFolder=()=>{}
+},saved)
+await page.click('[title^="保存 ⌘"]')
+await page.waitForFunction(()=>document.querySelector('header strong')?.innerText.endsWith('.soundgap'))
+const savedData=JSON.parse(fs.readFileSync(saved+'.soundgap'))
+assert.ok(savedData.state.words.length>100&&savedData.state.captions.length&&savedData.state.cuts.length)
+await app.evaluate(({dialog},saved)=>{dialog.showOpenDialog=async()=>({filePaths:[saved+'.soundgap']})},saved)
+await page.click('[title^="新建"]')
+await page.click('[title^="打开项目"]')
+await page.waitForFunction(()=>document.querySelector('header strong')?.innerText.endsWith('.soundgap'))
+await page.getByText('转写文本',{exact:true}).first().click()
+await page.locator('.finder input').fill('嗯')
+await page.waitForSelector('.hit')
 await page.screenshot({path:'.local/ui.png',scale:'css'})
+for(const ext of ['mp4','srt','mkv']){
+ await page.getByText('导出',{exact:true}).click()
+ await page.locator('.dialog select').nth(1).selectOption({label:ext})
+ if(ext!=='srt')await page.locator('.dialog select').last().selectOption(ext==='mp4'?'hard':'soft')
+ await page.getByText('选择位置并导出').click()
+ await page.waitForFunction(()=>document.querySelector('.error')||document.querySelector('footer').innerText.includes('导出完成'),null,{timeout:30000})
+ if(await page.locator('.error').count())throw Error(await page.locator('.error').innerText())
+ assert.ok(fs.statSync(saved+'.'+ext).size>0)
+ console.log('exported',saved+'.'+ext)
+}
+fs.writeFileSync('.local/last-run',saved)
+await app.evaluate(({dialog},saved)=>{dialog.showOpenDialog=async()=>({filePaths:[saved+'.mp4']})},saved)
+await page.getByText('导入媒体').click()
+await page.waitForFunction(()=>document.querySelector('video')?.duration<59)
+await page.click('.play')
+await page.waitForFunction(()=>document.querySelector('video')?.currentTime>1.4)
+await page.screenshot({path:'.local/play.png',scale:'css'})
+console.log('played',await page.locator('video').evaluate(v=>[v.duration,v.currentTime,v.videoWidth]))
 }finally{await app.close()}

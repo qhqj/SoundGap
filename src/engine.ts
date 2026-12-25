@@ -66,3 +66,25 @@ export function search(words:Word[],query:string,opt:any={},cuts:Span[]=[]){
  }
  return result
 }
+export function projectCues(cues:any[],length:number,cuts:Span[]){
+ const m=mapping(length,cuts)
+ const result:any[]=[]
+ for(const c of [...cues].sort((a,b)=>a.a-b.a)){
+ const words=c.tokens?.filter((w:Word)=>!cuts.some(s=>s.a<=(w.a+w.b)/2&&(w.a+w.b)/2<s.b))
+ const text=words?(c.prefix||'')+words.map((w:Word)=>w.text).join(''):c.text
+ if(!text.trim()||words&&!words.length)continue
+ const a=m.output(c.a),b=m.output(c.b)
+ if(b-a<10000)continue
+ if(result.length&&result.at(-1).b>a)result.at(-1).b=a
+ result.push({a,b,text,origin:c})
+ }
+ return result.filter(s=>s.b>s.a)
+}
+export function jobsFor(length:number,cuts:Span[],targets:Span[],cues:any[],batch:boolean){
+ const all=[{a:0,b:length}]
+ const ranges=targets.length?union(targets,length):all
+ return (batch?ranges.map(t=>[t]):[ranges]).map(group=>{
+ const keep=subtract(group,cuts)
+ return {keep,cues:projectCues(cues,length,subtract(all,keep)).map(({a,b,text})=>({a,b,text}))}
+ }).filter(j=>j.keep.length)
+}

@@ -66,3 +66,4 @@ footer{height:27px;font-size:11px;padding:0 14px;color:#abb3c0;border-top:1px so
 .filters{display:flex;flex-wrap:wrap;gap:8px;padding:7px 14px}.filters input[type=number]{width:84px}.filters textarea{width:100%}
 .compact{font-size:12px;gap:2px;padding:0 9px;border-top:1px solid var(--line);overflow-x:auto}
 .dialog p{line-height:1.8;user-select:text;word-break:break-word}.dialog input[type=number]{width:96px}
+.cue{padding:8px 16px;border-bottom:1px solid var(--line)}.cue textarea{width:100%;resize:vertical}.cue input{width:86px}.screen{container-type:size}.caption{paint-order:stroke fill;max-width:92%}.dialog .row{flex-wrap:wrap}.candidate small{cursor:help}.sentence .chosen.hit{background:#f3cb61;color:#1e232a;box-shadow:inset 0 -3px #4289de}.dialog button:not(.primary){background:#30343c}
