@@ -180,6 +180,23 @@ def encode(args, duration, report):
             raise ValueError("编码失败，请检查格式与编码器")
 
 
+def subtitle_language(req):
+    if req.get("view") == "双语":
+        return "mul"
+    if req.get("view") == "译文":
+        return {
+            "zh": "zho",
+            "zh-Hant": "zho",
+            "en": "eng",
+            "ja": "jpn",
+            "ko": "kor",
+            "fr": "fra",
+            "de": "deu",
+            "es": "spa",
+        }.get(req.get("targetLang"), "und")
+    return "und"
+
+
 def render(req, meta, job, out, report):
     ext = req["ext"]
     style = req.get("style", {})
@@ -244,7 +261,7 @@ def render(req, meta, job, out, report):
                 "-c:s",
                 "srt" if ext == "mkv" else "mov_text",
                 "-metadata:s:s:0",
-                "language=zho",
+                "language=" + subtitle_language(req),
             ]
     Path("video.filter").write_text(filters)
     args += [

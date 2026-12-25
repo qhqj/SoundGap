@@ -58,9 +58,13 @@ function recent(f) {
   cfg.recent = [f, ...cfg.recent.filter((i) => i !== f)].slice(0, 12);
   write(prefs, cfg);
 }
+const mtServer = path.join(home, '.venv/bin/llama-server');
+const mtModel = () => cfg.mtModel || path.join(home, '.local/translation/Hy-MT3-1.8B-Q4_K_M.gguf');
 function settings() {
   return {
     ...cfg,
+    mtEngine: fs.existsSync(mtServer),
+    mtReady: fs.existsSync(mtModel()),
     recovery: fs.existsSync(recovery),
     installed: fs.existsSync(cfg.models)
       ? fs
@@ -106,6 +110,8 @@ function pump() {
         HF_HUB_DISABLE_TELEMETRY: '1',
         HF_HUB_OFFLINE: data.op === 'download' ? '0' : '1',
         MODELS: cfg.models,
+        SG_MT_SERVER: mtServer,
+        SG_MT_MODEL: mtModel(),
         TMPDIR: temp,
         CACHE: mkdir(path.join(cfg.cache, 'soundgap-v1')),
       },
@@ -191,6 +197,10 @@ ipcMain.handle('sg', async (event, op, d) => {
       if (['models', 'cache', 'temp'].includes(d.key)) {
         const p = await choose('选择目录', [], true);
         if (p) cfg[d.key] = p;
+      }
+      if (d.key === 'mtModel') {
+        const model = await choose('选择 Hy-MT3 翻译模型', ['gguf']);
+        if (model && path.extname(model).toLowerCase() === '.gguf') cfg.mtModel = model;
       }
       if (d.prefs) cfg.options = d.prefs;
       write(prefs, cfg);
@@ -284,6 +294,7 @@ ipcMain.handle('sg', async (event, op, d) => {
     case 'download':
       return job({ op, name: d.name });
     case 'open':
+    case 'translate':
     case 'asr':
     case 'silence':
     case 'thumbs':

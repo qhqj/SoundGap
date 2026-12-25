@@ -48,6 +48,7 @@ import {
   CheckSquare,
   Square,
   FileText,
+  Languages,
 } from 'lucide-vue-next';
 import Timeline from './Timeline.vue';
 const elapsed = ref(0),
@@ -61,6 +62,12 @@ const api = {
   video = ref<HTMLVideoElement>(),
   timeline = ref<any>(),
   viewer = ref<HTMLElement>();
+const videoAspect = ref(0);
+function loaded() {
+  const v = video.value;
+  videoAspect.value = v?.videoHeight ? v.videoWidth / v.videoHeight : 0;
+  seek(time.value);
+}
 const meta = computed(() => media.value?.meta),
   length = computed(() => meta.value?.duration || 0);
 const path = ref(''),
@@ -93,6 +100,8 @@ const empty = () => ({
   cuts: [] as any[],
   mutes: [] as any[],
   captions: [] as any[],
+  targetLang: 'en',
+  captionView: '原文' as CaptionView,
   marks: [] as number[],
 });
 const state = ref(empty()),
@@ -216,7 +225,7 @@ async function load(f: string, restore?: any, proxy = false) {
   track.value = t;
   query.value = '';
   playlist = [];
-  state.value = pr?.state || empty();
+  state.value = { ...empty(), ...pr?.state };
   Object.assign(style, pr?.style);
   Object.assign(cueOptions, pr?.cueOptions);
   last = snapshot();
@@ -709,7 +718,7 @@ function historyMove(reverse: boolean) {
   to.value = [...to.value, last];
   last = from.value.at(-1)!;
   from.value = from.value.slice(0, -1);
-  state.value = { ...JSON.parse(last), raw: state.value.raw };
+  state.value = { ...empty(), ...JSON.parse(last), raw: state.value.raw };
   selection.value = [];
   change();
 }
@@ -892,7 +901,14 @@ watch(kind, () => {
 function copyTime() {
   navigator.clipboard.writeText(fmt(time.value)).catch(fail);
 }
-import { projectCues, jobsFor } from './engine.ts';
+import {
+  projectCues,
+  jobsFor,
+  captionText,
+  translated,
+  balancedRows,
+  type CaptionView,
+} from './engine.ts';
 const style = reactive({
   font: 'PingFang SC',
   size: 42,
@@ -903,10 +919,18 @@ const style = reactive({
   margin: 45,
   background: false,
 });
-const cueOptions = reactive({ limit: 22, max: 6, punct: true, names: false, fillers: true });
+const cueOptions = reactive({
+  joinShort: false,
+  limit: 22,
+  max: 6,
+  punct: true,
+  names: false,
+  fillers: true,
+});
 const out = reactive({
   ext: 'mp4',
   sub: 'none',
+  view: '原文' as CaptionView,
   hw: true,
   codec: 'h264',
   width: 0,
@@ -917,8 +941,69 @@ const out = reactive({
   mode: '整个项目',
 });
 const captions = computed(() => projectCues(state.value.captions, length.value, state.value.cuts));
+const languages: Record<string, string> = {
+  en: '英语',
+  zh: '简体中文',
+  'zh-Hant': '繁体中文',
+  ja: '日语',
+  ko: '韩语',
+  fr: '法语',
+  es: '西班牙语',
+  de: '德语',
+};
+const views: CaptionView[] = ['原文', '双语', '译文'];
+const pendingCues = computed(() =>
+  captions.value.filter((c) => !translated(c, state.value.targetLang)),
+);
+function setLine(c: any, lang: string, text: string) {
+  c.origin.translations ??= {};
+  c.origin.translations[lang] = { source: c.text, text: text.trim() };
+}
+function revise(c: any, text: string) {
+  if (locks.value[0]) return;
+  setLine(c, state.value.targetLang, text);
+  change();
+}
+function translateCues() {
+  if (locks.value[0] || busy.value) return;
+  const lang = state.value.targetLang;
+  const pending = pendingCues.value;
+  if (!pending.length) return;
+  const before = snapshot();
+  const source = media.value;
+  run('字幕翻译', async () => {
+    if (source !== media.value || snapshot() !== before || locks.value[0])
+      throw Error('项目已变化，请重新发起翻译');
+    const result = await api.call('translate', {
+      ...base(),
+      targetLang: lang,
+      lines: captions.value.flatMap((c, i, all) =>
+        translated(c, lang)
+          ? []
+          : [
+              {
+                text: c.text,
+                previous: all[i - 1]?.text.slice(-150) || '',
+                following: all[i + 1]?.text.slice(0, 150) || '',
+              },
+            ],
+      ),
+    });
+    if (
+      source !== media.value ||
+      snapshot() !== before ||
+      locks.value[0] ||
+      result.length !== pending.length
+    )
+      throw Error('字幕或剪辑已变化，未覆盖现有内容。请重新发起翻译');
+    pendingCues.value.forEach((c, i) => setLine(c, lang, result[i]));
+    if (state.value.captionView === '原文') state.value.captionView = '双语';
+    change();
+  });
+}
+const displayText = (c: any) => captionText(c, state.value.targetLang, state.value.captionView);
 const timelineCues = computed(() =>
-  captions.value.map((c) => ({ ...c.origin, outA: c.a, outB: c.b, text: c.text })),
+  captions.value.map((c) => ({ ...c.origin, outA: c.a, outB: c.b, text: displayText(c) })),
 );
 const nowCaption = computed(() => {
   const list = edited.value ? timelineCues.value : state.value.captions;
@@ -929,7 +1014,9 @@ const nowCaption = computed(() => {
     if (list[m].a <= time.value) l = m + 1;
     else r = m;
   }
-  return l && list[l - 1].b > time.value ? list[l - 1].text : '';
+  const cue = list[l - 1];
+  if (!cue || cue.b <= time.value) return '';
+  return edited.value ? cue.text : displayText({ origin: cue, text: cue.text });
 });
 const videoOut = computed(() => ['mp4', 'mov', 'mkv'].includes(out.ext));
 const replaceText = ref(''),
@@ -942,10 +1029,13 @@ function generate() {
   const words = wordList.value
     .filter((w) => cueOptions.fillers || !/^[嗯啊哦呃额]+[，。！？]*$/.test(w.text))
     .map((w) => ({ ...w, text: cueOptions.punct ? w.text : w.text.replace(/\p{P}/gu, '') }));
-  state.value.captions = rows(words, cueOptions.limit, cueOptions.max * 1e6).map((r) => {
+  const segment = cueOptions.joinShort ? balancedRows : rows;
+  const generated = segment(words, cueOptions.limit, cueOptions.max * 1e6).map((r) => {
     const prefix = cueOptions.names && r.speaker ? r.speaker + '　' : '';
     return { ...r, prefix, text: prefix + r.text, tokens: words.slice(r.first, r.last + 1) };
   });
+  state.value.captions = generated;
+  state.value.captionView = '原文';
   change();
   tab.value = '字幕';
   panel.value = '';
@@ -999,27 +1089,40 @@ function splitCue(c: any, merge = false) {
   change();
 }
 function exportPanel(selected = false) {
+  out.view = state.value.captionView;
   out.mode = selected ? '合并选区' : '整个项目';
   if (!meta.value?.video) out.ext = 'wav';
   if (!captions.value.length) out.sub = 'none';
   panel.value = '导出';
 }
 const exported = ref('');
+const includeCaptions = computed(
+  () => (videoOut.value && out.sub !== 'none') || ['srt', 'ass', 'vtt', 'txt'].includes(out.ext),
+);
 function render() {
   if (out.mode !== '整个项目' && !targets.value.length) return fail('尚未选择片段');
-  const jobs = jobsFor(
-    length.value,
-    state.value.cuts,
-    out.mode === '整个项目' ? [] : targets.value,
-    state.value.captions,
-    out.mode === '分别导出',
-  );
+  let jobs;
+  try {
+    jobs = jobsFor(
+      length.value,
+      state.value.cuts,
+      out.mode === '整个项目' ? [] : targets.value,
+      state.value.captions,
+      out.mode === '分别导出',
+      state.value.targetLang,
+      includeCaptions.value ? out.view : '原文',
+    );
+  } catch (e) {
+    panel.value = '';
+    return fail(e);
+  }
   if (!jobs.length) return fail('没有可用片段');
   panel.value = '';
   run('导出', async () => {
     const files = await api.call('export', {
       ...base(),
       ...out,
+      targetLang: state.value.targetLang,
       jobs,
       mutes: state.value.mutes,
       style,
@@ -1138,6 +1241,38 @@ function clearCache() {
               <Download />导出字幕
             </button>
           </div>
+          <div class="tools compact translation" v-if="captions.length">
+            <Languages />
+            <select
+              aria-label="目标语言"
+              v-model="state.targetLang"
+              @change="change"
+              :disabled="!!busy"
+            >
+              <option v-for="(name, code) in languages" :value="code">{{ name }}</option>
+            </select>
+            <button v-if="!prefs.mtEngine || !prefs.mtReady" @click="panel = '设置'">
+              配置翻译模型
+            </button>
+            <button
+              v-else
+              class="translate"
+              :disabled="!!busy || locks[0] || !pendingCues.length"
+              @click="translateCues"
+              title="用本地 Hy-MT3 翻译缺失或已变化的字幕，保留已有译文"
+            >
+              {{ pendingCues.length ? '翻译 ' + pendingCues.length + ' 条' : '已译完' }}
+            </button>
+            <i />
+            <select
+              aria-label="字幕预览"
+              v-model="state.captionView"
+              @change="change"
+              :disabled="!!busy"
+            >
+              <option v-for="view in views">{{ view }}</option>
+            </select>
+          </div>
           <div class="filters" v-if="captions.length">
             <input style="flex: 1" v-model="replaceText" placeholder="查找" /><input
               style="flex: 1"
@@ -1176,6 +1311,20 @@ function clearCache() {
                 :disabled="locks[0]"
                 :value="c.text"
                 @change="updateCue(c.origin, ($event.target as HTMLTextAreaElement).value)"
+              ></textarea>
+              <textarea
+                v-if="state.captionView !== '原文' || c.origin.translations?.[state.targetLang]"
+                class="translated"
+                rows="2"
+                :aria-label="languages[state.targetLang] + '译文'"
+                :disabled="locks[0]"
+                :value="translated(c, state.targetLang)"
+                :placeholder="
+                  c.origin.translations?.[state.targetLang]?.text
+                    ? '原文已变化，待重译'
+                    : '待翻译 · 可直接输入' + languages[state.targetLang]
+                "
+                @change="revise(c, ($event.target as HTMLTextAreaElement).value)"
               ></textarea>
               <div class="row">
                 <small>源秒</small
@@ -1423,7 +1572,7 @@ function clearCache() {
               :muted="muted || silent"
               :playbackRate="speed"
               :style="{ transform: 'scale(' + scale + ')', opacity: hidden[1] ? 0 : 1 }"
-              @loadedmetadata="seek(time)"
+              @loadedmetadata="loaded"
               @error="proxy"
               @play="startTick"
               @pause="playing = false"
@@ -1435,18 +1584,31 @@ function clearCache() {
             </div>
             <div
               v-if="nowCaption && !hidden[0]"
-              class="caption"
-              :style="{
-                fontFamily: style.font,
-                fontSize: style.size / 7.2 + 'cqh',
-                color: style.color,
-                fontWeight: style.bold ? 700 : 400,
-                bottom: style.margin / 7.2 + '%',
-                background: style.background ? style.edge : 'transparent',
-                WebkitTextStroke: style.stroke / 7.2 + 'cqh ' + style.edge,
-              }"
+              class="caption-frame"
+              :style="
+                meta.video && videoAspect
+                  ? {
+                      width: 'min(100cqw, ' + videoAspect * 100 + 'cqh)',
+                      height: 'min(100cqh, ' + 100 / videoAspect + 'cqw)',
+                      transform: 'scale(' + scale + ')',
+                    }
+                  : {}
+              "
             >
-              {{ nowCaption }}
+              <div
+                class="caption"
+                :style="{
+                  fontFamily: style.font,
+                  fontSize: style.size / 7.2 + 'cqh',
+                  color: style.color,
+                  fontWeight: style.bold ? 700 : 400,
+                  bottom: style.margin / 7.2 + '%',
+                  background: style.background ? style.edge : 'transparent',
+                  WebkitTextStroke: style.stroke / 7.2 + 'cqh ' + style.edge,
+                }"
+              >
+                {{ nowCaption }}
+              </div>
             </div></template
           >
           <div v-else class="empty">
@@ -1639,16 +1801,16 @@ function clearCache() {
         <template v-if="panel === '字幕设置'">
           <div class="row">
             <button
-              v-for="(preset, i) in ['白字黑边', '黑底白字', '会议字幕', '短视频字幕']"
+              v-for="(preset, i) in ['白字黑边', '黑底白字', '会议字幕', '短视频字幕', '双语访谈']"
               @click="
                 Object.assign(style, {
-                  size: [42, 42, 34, 58][i],
+                  size: [42, 42, 34, 58, 34][i],
                   color: i === 3 ? '#ffdb69' : '#ffffff',
                   edge: '#000000',
                   bold: i === 3,
                   background: i === 1,
                   stroke: i === 1 ? 5 : 2,
-                  margin: i === 3 ? 100 : 45,
+                  margin: i === 4 ? 140 : i === 3 ? 100 : 45,
                 });
                 change();
               "
@@ -1681,6 +1843,9 @@ function clearCache() {
             <label><input type="checkbox" v-model="cueOptions.punct" />保留标点</label
             ><label><input type="checkbox" v-model="cueOptions.names" />显示说话人</label
             ><label><input type="checkbox" v-model="cueOptions.fillers" />保留语气词</label>
+            <label title="生成时优先在标点和词边界断句，尽量避免不足 0.8 秒的字幕"
+              ><input type="checkbox" v-model="cueOptions.joinShort" />合并短句</label
+            >
           </div>
           <small>断句选项在下次生成时生效。样式适用于 ASS 和硬字幕，预览为近似效果。</small>
           <div class="row">
@@ -1748,13 +1913,21 @@ function clearCache() {
               />
             </div>
             <div class="row">
-              字幕<select v-model="out.sub">
+              字幕<select aria-label="字幕封装" v-model="out.sub">
                 <option value="none">不含字幕</option>
                 <option value="hard">压制硬字幕</option>
                 <option value="soft">封装软字幕</option></select
               ><small>软字幕不保留 ASS 样式</small>
             </div></template
           >
+          <div class="row" v-if="includeCaptions && captions.length">
+            字幕内容<select aria-label="导出字幕内容" v-model="out.view">
+              <option v-for="view in views">{{ view }}</option></select
+            ><small v-if="out.view !== '原文'"
+              >{{ languages[state.targetLang] }} ·
+              {{ out.view === '双语' ? '原文在上，译文在下' : '只导出译文' }}</small
+            >
+          </div>
           <label v-if="videoOut || ['aac', 'mp3'].includes(out.ext)"
             >音频 kbps <input type="number" min="32" max="320" v-model="out.audioRate"
           /></label>
@@ -1800,6 +1973,17 @@ function clearCache() {
               </option>
             </select></label
           >
+          <div class="row">
+            <Languages />本地翻译 · Hy-MT3
+            <small>{{
+              !prefs.mtEngine
+                ? '缺少 llama-server，见 README'
+                : prefs.mtReady
+                  ? '已就绪'
+                  : '缺少模型'
+            }}</small>
+            <i /><button @click="configure('mtModel')">选择 GGUF</button>
+          </div>
           <small>MLX · Metal　任务完成后自动释放模型</small>
           <div class="row" v-for="m in types">
             {{ m }}<i /><small v-if="prefs.installed.includes(m)">已安装</small

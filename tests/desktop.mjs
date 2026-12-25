@@ -141,10 +141,7 @@ try {
     await page.getByText('导出', { exact: true }).click();
     await page.locator('.dialog select').nth(1).selectOption({ label: ext });
     if (ext !== 'srt')
-      await page
-        .locator('.dialog select')
-        .last()
-        .selectOption(ext === 'mp4' ? 'hard' : 'soft');
+      await page.getByLabel('字幕封装').selectOption(ext === 'mp4' ? 'hard' : 'soft');
     await page.getByText('选择位置并导出').click();
     await page.waitForFunction(
       () =>

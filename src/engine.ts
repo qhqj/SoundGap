@@ -141,6 +141,8 @@ export function jobsFor(
   targets: Span[],
   cues: any[],
   batch: boolean,
+  lang = 'en',
+  view: CaptionView = '原文',
 ) {
   const all = [{ a: 0, b: length }];
   const ranges = targets.length ? union(targets, length) : all;
@@ -149,12 +151,91 @@ export function jobsFor(
       const keep = subtract(group, cuts);
       return {
         keep,
-        cues: projectCues(cues, length, subtract(all, keep)).map(({ a, b, text }) => ({
-          a,
-          b,
-          text,
+        cues: projectCues(cues, length, subtract(all, keep)).map((cue) => ({
+          a: cue.a,
+          b: cue.b,
+          text: captionText(cue, lang, view, true),
         })),
       };
     })
     .filter((j) => j.keep.length);
+}
+
+export type CaptionView = '原文' | '双语' | '译文';
+export function translated(c: any, lang: string): string {
+  const record = c.origin.translations?.[lang];
+  return record?.source === c.text ? record.text.trim() : '';
+}
+export function captionText(c: any, lang: string, view: CaptionView, strict = false) {
+  if (view === '原文') return c.text;
+  const line = translated(c, lang);
+  if (!line) {
+    if (strict) throw Error('导出范围中有缺失或失效的译文。请补译、调整选区或改用原文。');
+    return view === '双语' ? c.text : '';
+  }
+  return view === '译文' ? line : c.text + '\n' + line;
+}
+
+// Prefer punctuation and whole words over a hard character wrap. Score possible
+// breaks backwards so the last few characters don't end up in a flash cue.
+export function balancedRows(words: Word[], limit: number, max: number) {
+  const segments = new Intl.Segmenter('zh', { granularity: 'word' });
+  const boundaries = new Set(
+    Array.from(segments.segment(words.map((w) => w.text).join('')), (s) => s.index),
+  );
+  const costs = new Float64Array(words.length + 1);
+  const next = new Uint32Array(words.length);
+  let offset = words.reduce((n, w) => n + w.text.length, 0);
+  for (let i = words.length - 1; i >= 0; i--) {
+    const start = words[i];
+    offset -= start.text.length;
+    let crossed = 0;
+    let count = 0,
+      speaker = start.speaker;
+    costs[i] = Infinity;
+    for (let j = i; j < words.length; j++) {
+      const w = words[j],
+        prev = words[j - 1];
+      count += w.text.length;
+      const span = w.b - start.a;
+      if (
+        j > i &&
+        !w.join &&
+        (w.break ||
+          (speaker && w.speaker && speaker !== w.speaker) ||
+          w.a - prev.b > 550000 ||
+          span > max ||
+          count > limit)
+      )
+        break;
+      if (j > i && /[。？！!?；]\s*$/.test(prev.text)) crossed += 9;
+      speaker ||= w.speaker;
+      if (words[j + 1]?.join) continue;
+      const pause = /[，、。？！!?；,.;]\s*$/.test(w.text);
+      const penalty =
+        (j === words.length - 1 || pause ? 0 : boundaries.has(offset + count) ? 4 : 10) +
+        (span < 800000 ? 15 : 0) +
+        (count < 4 ? 6 : 0);
+      const cost = costs[j + 1] + 5 + crossed + penalty + (1 - count / limit) ** 2;
+      if (cost < costs[i]) {
+        costs[i] = cost;
+        next[i] = j + 1;
+      }
+    }
+  }
+  const result = [];
+  for (let i = 0; i < words.length;) {
+    const end = next[i] || i + 1,
+      part = words.slice(i, end);
+    result.push({
+      a: words[i].a,
+      b: words[end - 1].b,
+      first: i,
+      last: end - 1,
+      speaker: part.find((w) => w.speaker)?.speaker,
+      text: part.map((w) => w.text).join(''),
+    });
+    i = end;
+  }
+  return result;
 }

@@ -31,6 +31,10 @@ def run(req):
         return analyze(path, meta, track, folder, report, req.get("proxy", False))
     if meta["fingerprint"] != req["fingerprint"]:
         raise ValueError("素材已更改，请重新导入")
+    if op == "translate":
+        from translation import translate
+
+        return translate(req["lines"], req["targetLang"], report)
     if op == "thumbs":
         return thumbs(path, meta, folder, int(req["a"]), int(req["b"]), req["count"])
     if op == "export":

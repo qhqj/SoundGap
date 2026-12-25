@@ -121,3 +121,40 @@ def test_long_chunks(tmp_path):
         assert chunks[0][0] == 0 and chunks[-1][1] == len(f)
         assert max(b - a for _, _, a, b in chunks) < 28 * 16000
         assert all(a[1] == b[0] and a[3] > b[2] for a, b in zip(chunks, chunks[1:]))
+
+
+def test_translation_context_and_nonempty_result(monkeypatch):
+    import translation
+
+    def request(path, data):
+        prompt = data["messages"][0]["content"]
+        assert "前文：昨天" in prompt and "后文：明天" in prompt
+        assert prompt.endswith("今天")
+        return {"choices": [{"finish_reason": "stop", "message": {"content": "Today"}}]}
+
+    monkeypatch.setattr(translation, "request", request)
+    assert translation.translate_one("今天", "英语", "昨天", "明天") == "Today"
+    monkeypatch.setattr(
+        translation,
+        "request",
+        lambda *_: {
+            "choices": [{"finish_reason": "length", "message": {"content": "trunc"}}]
+        },
+    )
+    with pytest.raises(ValueError, match="截断"):
+        translation.translate_one("今天", "英语", "", "")
+    with pytest.raises(ValueError, match="目标语言"):
+        translation.translate([], "unknown", print)
+
+
+@pytest.mark.parametrize("mode", ["srt", "ass", "vtt", "txt"])
+def test_bilingual_lines(mode):
+    data = [{"a": 100000, "b": 2000000, "text": "早上好\nGood morning"}]
+    text = render.subtitle(data, mode, {})
+    assert ("早上好" + (r"\N" if mode == "ass" else "\n") + "Good morning") in text
+
+
+def test_soft_caption_language():
+    assert render.subtitle_language({"view": "双语", "targetLang": "en"}) == "mul"
+    assert render.subtitle_language({"view": "译文", "targetLang": "ja"}) == "jpn"
+    assert render.subtitle_language({"view": "原文"}) == "und"

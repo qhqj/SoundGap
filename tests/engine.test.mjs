@@ -81,3 +81,51 @@ test('deleted words disappear, edited captions survive and selected pieces start
   assert.equal(j.length, 2);
   assert.equal(j[1].cues[0].a, 0);
 });
+
+import { captionText, balancedRows } from '../src/engine.ts';
+test('bilingual exports follow the edited text, target language and selected range', () => {
+  const tokens = [
+    { a: 0, b: 200000, text: '呃' },
+    { a: 200000, b: 900000, text: '你好' },
+  ];
+  const cue = {
+    a: 0,
+    b: 900000,
+    text: '呃你好',
+    tokens,
+    translations: {
+      en: { source: '你好', text: 'Hello' },
+      ja: { source: '你好', text: 'こんにちは' },
+    },
+  };
+  const cuts = [tokens[0]];
+  const c = projectCues([cue], 900000, cuts)[0];
+  assert.equal(captionText(c, 'en', '原文'), '你好');
+  assert.equal(captionText(c, 'ja', '译文'), 'こんにちは');
+  assert.deepEqual(jobsFor(900000, cuts, [], [cue], false, 'en', '双语')[0].cues, [
+    { a: 0, b: 700000, text: '你好\nHello' },
+  ]);
+  assert.equal(
+    jobsFor(900000, [], [tokens[1]], [cue], true, 'en', '译文')[0].cues[0].text,
+    'Hello',
+  );
+  assert.throws(() => jobsFor(900000, [], [], [cue], false, 'en', '双语'), /补译/);
+  assert.throws(() => jobsFor(900000, cuts, [], [cue], false, 'ko', '译文'), /补译/);
+  assert.equal(captionText({ origin: cue, text: '改写' }, 'en', '双语'), '改写');
+  assert.equal(captionText({ origin: cue, text: '改写' }, 'en', '译文'), '');
+});
+test('optional short cue merge respects duration, speaker, explicit breaks and word timings', () => {
+  const rows = ['早', '上好', '呀', '好'].map((text, i) => {
+    const word = { a: i * 200000, b: (i + 1) * 200000, text, break: i === 3 };
+    return { ...word, first: i, last: i, prefix: '', tokens: [word], speaker: i < 2 ? 'A' : 'B' };
+  });
+  const list = balancedRows(rows, 10, 1000000);
+  assert.deepEqual(
+    list.map((c) => c.text),
+    ['早上好', '呀', '好'],
+  );
+  assert.equal(rows[list[0].last].a, 200000);
+  assert.equal(list[0].text, '早上好');
+  assert.equal(balancedRows(rows, 10, 300000).length, 4);
+  assert.equal(balancedRows(rows, 2, 1000000).length, 4);
+});
