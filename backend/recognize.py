@@ -1,6 +1,8 @@
 """Offline MLX evaluation and inference on mono 16 kHz PCM."""
 
 import gc
+import hashlib
+import json
 import time
 import unicodedata
 from pathlib import Path
@@ -77,6 +79,7 @@ def infer(
     corrected=None,
     offset=0,
     language="Chinese",
+    resume=False,
 ):
     import mlx.core as mx
     from mlx_audio import stt, vad
@@ -103,10 +106,19 @@ def infer(
         if corrected is not None and len(parts) != 1:
             raise ValueError("请选取不超过 27 秒的片段")
         raw = []
+        signature = hashlib.sha256(
+            json.dumps([asr, language, parts]).encode()
+        ).hexdigest()[:20]
+        checkpoint = Path(wav).with_suffix("." + signature + ".partial.json")
         if corrected is None:
+            if resume and checkpoint.is_file():
+                raw = json.loads(checkpoint.read_text())
             model = load(asr)
             t = time.perf_counter()
             for n, (i, j, a, b) in enumerate(parts):
+                if n < len(raw):
+                    report("恢复语音识别", (n + 1) / len(parts))
+                    continue
                 f.seek(a)
                 samples = f.read(b - a, dtype="float32")
                 text = ""
@@ -115,6 +127,10 @@ def infer(
                         samples, language=language, max_tokens=512
                     ).text.strip()
                 raw.append(dict(start=a, end=b, text=text))
+                if resume:
+                    temp = checkpoint.with_suffix(".tmp")
+                    temp.write_text(json.dumps(raw, ensure_ascii=False))
+                    temp.replace(checkpoint)
                 report("语音识别", (n + 1) / len(parts))
                 mx.clear_cache()
             stats["asr"] = time.perf_counter() - t
@@ -145,11 +161,11 @@ def infer(
                     end = offset + round(e * 1e6 / SR)
                     if end <= start:
                         skipped.append(label)
-                        if words and 0 <= start - words[-1]['b'] <= 80000:
-                            words[-1]['text']+=label
-                            words[-1]['review']=True
+                        if words and 0 <= start - words[-1]["b"] <= 80000:
+                            words[-1]["text"] += label
+                            words[-1]["review"] = True
                         else:
-                            pending+=label
+                            pending += label
                         continue
                     if words and start < words[-1]["b"]:
                         prev = words[-1]
@@ -159,8 +175,16 @@ def infer(
                             and end <= prev["b"] + 40000
                         ):
                             continue
-                    words.append(dict(a=start, b=end, text=pending+label, speaker="",review=bool(pending)))
-                    pending=""
+                    words.append(
+                        dict(
+                            a=start,
+                            b=end,
+                            text=pending + label,
+                            speaker="",
+                            review=bool(pending),
+                        )
+                    )
+                    pending = ""
             report("强制对齐", (n + 1) / len(parts))
             mx.clear_cache()
         stats["align"] = time.perf_counter() - t
@@ -173,12 +197,12 @@ def infer(
             names = {}
 
             # Streaming output preserves speaker slots within a recording.
-            def stamp(seg):
+            def stamp(seg, correction=0):
                 if seg.speaker not in names:
                     names[seg.speaker] = chr(65 + len(names))
                 return (
-                    offset + round(seg.start * 1e6),
-                    offset + round(seg.end * 1e6),
+                    offset + round((seg.start + correction) * 1e6),
+                    offset + round((seg.end + correction) * 1e6),
                     names[seg.speaker],
                 )
 
@@ -188,13 +212,23 @@ def infer(
                     stamp(x) for x in model.generate(f.read(dtype="float32")).segments
                 ]
             else:
-                for packet in model.generate_stream(str(wav)):
-                    turns.extend(stamp(x) for x in packet.segments)
-                    if turns:
-                        report(
-                            "说话人区分",
-                            min(1, (turns[-1][1] - offset) * SR / 1e6 / len(f)),
-                        )
+                # feed() offsets segments by processed feature frames. Snap that
+                # origin to the exact PCM position to remove block padding drift.
+                state = model.init_streaming_state()
+                proc = model._processor_config
+                step = (
+                    proc.hop_length
+                    * model.config.fc_encoder_config.subsampling_factor
+                    / proc.sampling_rate
+                )
+                block = SR * 8
+                for pos in range(0, len(f), block):
+                    shift = pos / SR - state.frames_processed * step
+                    samples = f.read(block, dtype="float32", fill_value=0)
+                    packet, state = model.feed(samples, state, sample_rate=SR)
+                    turns.extend(stamp(x, shift) for x in packet.segments)
+                    report("说话人区分", min(1, (pos + block) / len(f)))
+                del state
             turns.sort()
             cursor = 0
             for w in words:
@@ -211,6 +245,8 @@ def infer(
             stats["speaker"] = time.perf_counter() - t
             del model
             free()
+    if corrected is None and resume:
+        checkpoint.unlink(missing_ok=True)
     stats["metal"] = mx.get_peak_memory()
     return dict(words=words, raw=raw, unaligned=skipped, stats=stats)
 
