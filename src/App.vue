@@ -21,8 +21,8 @@ const settings=async()=>prefs.value=await api.call('settings')
 onMounted(()=>{settings();api.listen(d=>{busy.value=d.stage;progress.value=d.progress});window.addEventListener('keydown',key)})
 onBeforeUnmount(()=>{cancelAnimationFrame(raf);window.removeEventListener('keydown',key)})
 const base=()=>({path:path.value,track:track.value,fingerprint:meta.value?.fingerprint})
-function project(){return {...base(),version:1,meta:meta.value,state:state.value,time:time.value}}
-function change(){dirty.value=true;clearTimeout(saving);saving=window.setTimeout(auto,550)}
+function project(){return {...base(),version:1,history:undoList.value.slice(-3),dict:dict.value,plans:plans.value,disabled:disabled.value,meta:meta.value,state:state.value,time:time.value}}
+function change(){remember();dirty.value=true;clearTimeout(saving);saving=window.setTimeout(auto,550)}
 async function auto(){if(media.value)await api.call('auto',{project:project()}).catch(fail)}
 async function save(as=false){if(!media.value)return;try{const f=await api.call('save',{file:as?'':file.value,project:project()});if(f){file.value=f;dirty.value=false;status.value='项目已保存';settings()}}catch(e){fail(e)}}
 async function load(f:string,restore?:any,proxy=false){
@@ -34,10 +34,10 @@ async function load(f:string,restore?:any,proxy=false){
  frames=data.frames?new Float64Array(new BigInt64Array(Uint8Array.from(atob(data.frames),c=>c.charCodeAt(0)).buffer).map(x=>x).buffer):new Float64Array()
  if(data.frames)frames=Float64Array.from(new BigInt64Array(frames.buffer) as any,(x:any)=>Number(x))
  media.value={...data,track:t};path.value=f;file.value=restore?.file||'';track.value=t
- query.value='';playlist=[];state.value=pr?.state||empty();selection.value=[];time.value=pr?.time||0;dirty.value=false;panel.value=''
+ query.value='';playlist=[];state.value=pr?.state||empty();last=snapshot();undoList.value=pr?.history||[];redoList.value=[];if(pr?.dict)dict.value=pr.dict;plans.value=pr?.plans||{};disabled.value=pr?.disabled||[];ignored.value=[];pauses.value=[];selection.value=[];time.value=pr?.time||0;dirty.value=false;panel.value=''
  await nextTick();settings();await auto()
 }
-function fresh(){if(dirty.value&&!confirm('放弃未保存的更改？'))return;clearTimeout(saving);video.value?.pause();media.value=null;path.value=file.value='';state.value=empty();selection.value=[];time.value=0;dirty.value=false;settings()}
+function fresh(){if(dirty.value&&!confirm('放弃未保存的更改？'))return;clearTimeout(saving);video.value?.pause();media.value=null;path.value=file.value='';state.value=empty();last=snapshot();undoList.value=[];redoList.value=[];pauses.value=[];selection.value=[];time.value=0;dirty.value=false;settings()}
 function open(op='pick',arg?:any){
  if(dirty.value&&!confirm('当前项目有未保存的更改，继续打开？'))return
  run('打开素材',async()=>{let d=op==='drop'?await api.drop(arg):await api.call(op,arg);if(d)await load(typeof d==='string'?d:d.project.path,d.project?d:undefined)})
@@ -58,9 +58,9 @@ function startTick(){playing.value=true;cancelAnimationFrame(raf);tick()}
 function tick(){
  const v=video.value;if(!v)return
  time.value=Math.round(v.currentTime*1e6)
- checkPlaylist();if(!v.paused)raf=requestAnimationFrame(tick)
+ if(!checkPlaylist()&&!v.paused)skip();if(!v.paused)raf=requestAnimationFrame(tick)
 }
-function toggle(){const v=video.value;if(!v)return;playlist=[];if(v.paused)v.play().catch(fail);else v.pause()}
+function toggle(){clearInterval(reverseTimer);const v=video.value;if(!v)return;playlist=[];if(v.paused)v.play().catch(fail);else v.pause()}
 function frame(t:number,dir:number){
  if(!frames.length)return t+dir*10000
  let a=0,b=frames.length
@@ -76,6 +76,11 @@ function key(e:KeyboardEvent){
  if(cmd&&k==='o'){e.preventDefault();return open('project')}
  if(cmd&&k==='s'){e.preventDefault();return save(e.shiftKey)}
  if(panel.value||/INPUT|SELECT|TEXTAREA/.test((e.target as HTMLElement)?.tagName))return
+ if(cmd&&k==='z'){e.preventDefault();historyMove(e.shiftKey);return}
+ if(k==='delete'||k==='backspace')apply('删除')
+ if(k==='i')selection.value=[{a:time.value,b:selection.value[0]?.b>time.value?selection.value[0].b:length.value}]
+ if(k==='o')selection.value=[{a:selection.value[0]?.a<time.value?selection.value[0].a:0,b:time.value}]
+ if(['j','k','l'].includes(k))shuttle(k)
  if(k===' '){e.preventDefault();toggle()}
  if(k==='arrowleft'||k==='arrowright')step(k==='arrowleft'?-1:1)
  if(k==='+'||k==='='||k==='-')timeline.value.scale(k==='-'?.5:2)
@@ -156,15 +161,107 @@ function correct(){
 }
 
 function hasSelection(){return !getSelection()?.isCollapsed}
+const undoList=shallowRef<string[]>([]),redoList=shallowRef<string[]>([])
+function snapshot(){return JSON.stringify({...state.value,raw:[]})}
+let last=snapshot()
+function remember(){
+ const now=snapshot()
+ if(now!==last){undoList.value=[...undoList.value.slice(-19),last];last=now;redoList.value=[]}
+}
+function historyMove(reverse:boolean){
+ const from=reverse?redoList:undoList,to=reverse?undoList:redoList
+ if(!from.value.length)return
+ to.value=[...to.value,last];last=from.value.at(-1)!;from.value=from.value.slice(0,-1)
+ state.value={...JSON.parse(last),raw:state.value.raw};selection.value=[];change()
+}
+const edited=ref(true),map=computed(()=>mapping(length.value,state.value.cuts))
+const silent=computed(()=>edited.value&&!playlist.length&&state.value.mutes.some(c=>c.a<=time.value&&time.value<c.b))
+function skip(){
+ if(!edited.value)return
+ const c=state.value.cuts.find(c=>time.value>=c.a&&time.value<c.b)
+ if(c)seek(c.b)
+}
+const dict=ref('嗯嗯 啊啊 嗯 啊 呃 额 哦 那个 这个 就是 然后 怎么说呢 对吧 是吧 我我我 这个这个'),plans=ref<Record<string,string>>({}),plan=ref('默认'),disabled=ref<string[]>([])
+const terms=computed(()=>[...new Set(dict.value.split(/\s+/).filter(Boolean))])
+const kind=ref('语气词'),pauses=ref<any[]>([]),ignored=ref<string[]>([]),threshold=ref(-40),minimum=ref(1.5),protect=ref(.08),retain=ref(.4),vad=ref(true),region=ref(false)
+const candidates=computed(()=>{
+ if(kind.value==='停顿')return pauses.value.filter(w=>!state.value.cuts.some(c=>overlap(w,c)))
+ const words=wordList.value
+ const list=search(words,terms.value.filter(w=>!disabled.value.includes(w)).join('\n'),{multi:true,live:true,space:true},state.value.cuts)
+ return list.map(m=>{
+ const prev=words[m.first-1],next=words[m.last+1],pure=/^[嗯呃额啊哦]+$/.test(m.text)
+ const gap=!prev||m.a-prev.b>140000||/[，。！？]$/.test(prev.text)
+ const isolated=!next||next.a-m.b>130000||/[，。！？]$/.test(words[m.last].text)
+ const suggest=pure&&gap&&isolated&&m.b-m.a<1400000&&!words.slice(m.first,m.last+1).some(w=>w.review)
+ return {...m,suggest,reason:suggest?'短促且独立':pure?'与上下文连读或对齐待核对':'可能有实际含义'}
+ })
+})
+const available=computed(()=>candidates.value.filter(s=>!ignored.value.includes(s.id)))
+function detect(){
+ const target=region.value?union(selection.value):[]
+ if(region.value&&!target.length)return fail('请先在时间轴选择检测区域')
+ run('检测停顿',async()=>{
+ const out=await api.call('silence',{...base(),threshold:threshold.value,minimum:Math.round(minimum.value*1e6),protect:Math.round(protect.value*1e6),vad:vad.value})
+ pauses.value=out.filter((s:any)=>!target.length||target.some(t=>s.a>=t.a&&s.b<=t.b)).map((s:any)=>({...s,id:'p'+s.a,reason:'低能量 · 需试听'}))
+ ignored.value=[];selection.value=[]
+ })
+}
+function ignore(s:any){
+ if(ignored.value.includes(s.id))ignored.value=ignored.value.filter(id=>id!==s.id)
+ else {ignored.value.push(s.id);selection.value=selection.value.filter(m=>s.id!==m.id)}
+}
+function apply(op:string){
+ let items=union(targets.value,length.value)
+ if(!items.length)return
+ if(locks.value[2]||op!=='静音'&&locks.value.some(Boolean))return fail('请先解锁关联轨道')
+ const st=state.value
+ if(op==='缩短')items=union(items.map(s=>({a:s.a+retain.value*5e5,b:s.b-retain.value*5e5})),length.value)
+ if(op==='仅保留')items=subtract([{a:0,b:length.value}],items)
+ const affected=op==='恢复'?duration(items)-duration(subtract(items,[...st.cuts,...st.mutes])):duration(subtract(items,op==='静音'?[...st.cuts,...st.mutes]:st.cuts))
+ if(!affected)return fail('没有可更改的区间')
+ if(!['静音','恢复'].includes(op)&&affected>=map.value.total)return fail('请至少保留一段素材')
+ if(!confirm(op+' · '+items.length+' 段，共影响 '+(affected/1e6).toFixed(3)+' 秒\n'+items.slice(0,5).map(s=>fmt(s.a)+' — '+fmt(s.b)).join('\n')+(items.length>5?'\n…':'')))return
+ if(op==='恢复'){st.cuts=subtract(st.cuts,items);st.mutes=subtract(st.mutes,items)}
+ else if(op==='静音')st.mutes=union([...st.mutes,...items])
+ else st.cuts=union([...st.cuts,...items])
+ selection.value=[];playlist=[];current.value=matches.value.length?0:-1
+ edited.value=true;skip();change()
+}
+function adjust(side:'a'|'b',n:number,byFrame=false){
+ const x=targets.value[0];if(!x)return
+ const y={...x,[side]:Math.max(0,Math.min(length.value,byFrame?frame(x[side],n):x[side]+n*1000))}
+ if(y.b>y.a){selection.value=[y,...targets.value.slice(1)];seek(y[side])}
+}
+function splitAt(t:number){
+ const a=Math.max(0,...state.value.marks.filter(m=>m<t)),b=Math.min(length.value,...state.value.marks.filter(m=>m>t))
+ selection.value=[{a,b}]
+}
+let reverseTimer=0
+function shuttle(k:string){clearInterval(reverseTimer);video.value?.pause();if(k==='j')reverseTimer=window.setInterval(()=>{if(time.value<=0)clearInterval(reverseTimer);seek(time.value-80000)},80);if(k==='l')video.value?.play()}
+async function importWords(){try{const d=await api.call('dictionary');if(d)dict.value=d.join(' ')}catch(e){fail(e)}}
+watch(tab,()=>{selection.value=[];query.value='';filters.value=false})
+watch(kind,()=>{selection.value=[];ignored.value=[]})
+function copyTime(){navigator.clipboard.writeText(fmt(time.value)).catch(fail)}
 </script>
 <template>
 <main @dragover.prevent @drop.prevent="open('drop',$event.dataTransfer?.files[0])">
-<header><div class="logo"><AudioLines/>声隙</div><span class="sep"/><button title="新建项目" @click="fresh"><FilePlus2/></button><button title="打开项目 ⌘O" @click="open('project')"><FolderOpen/></button><button title="最近打开" @click="panel='最近打开'"><History/></button><button @click="open()"><Import/>导入媒体</button><button @click="save()" :disabled="!media" title="保存 ⌘S · 另存为 ⇧⌘S"><Save/></button><i/><strong>{{file.split('/').pop()||meta?.name||'未命名项目'}}</strong><small>{{dirty?'已自动暂存':file?'已保存':''}}</small><i/>
+<header><div class="logo"><AudioLines/>声隙</div><span class="sep"/><button title="新建项目" @click="fresh"><FilePlus2/></button><button title="打开项目 ⌘O" @click="open('project')"><FolderOpen/></button><button title="最近打开" @click="panel='最近打开'"><History/></button><button @click="open()"><Import/>导入媒体</button><button @click="save()" :disabled="!media" title="保存 ⌘S · 另存为 ⇧⌘S"><Save/></button><i/><button title="撤销" :disabled="!undoList.length" @click="historyMove(false)"><Undo2/></button><button title="重做" :disabled="!redoList.length" @click="historyMove(true)"><Redo2/></button><strong>{{file.split('/').pop()||meta?.name||'未命名项目'}}</strong><small>{{dirty?'已自动暂存':file?'已保存':''}}</small><i/>
 <button :disabled="!meta?.audio.length||!!busy" @click="recognize()"><Mic/>语音识别</button><!-- actions -->
 <button title="项目与设置" @click="panel='设置'"><Settings/></button></header>
 <article><aside :style="{width:width+'%'}">
-<div class="tools tabs"><button v-for="name in ['转写文本']" :class="{selected:tab===name}" @click="tab=name">{{name}}</button><i/><button title="查看原始识别" :disabled="!state.raw.length" @click="panel='原始记录'"><FileText/></button><button :class="{on:follow}" title="跟随播放" @click="follow=!follow"><LocateFixed/></button></div>
-<div class="finder"><Search/><input ref="searchBox" v-model="query" placeholder="搜索转写文本　⌘ F" @keydown.enter.prevent="jump($event.shiftKey?-1:1)"><small>{{hits===null?'正则错误':(matches.length?current+1:0)+' / '+matches.length}}</small><button title="上一项" @click="jump(-1)"><ChevronUp/></button><button title="下一项" @click="jump(1)"><ChevronDown/></button><button title="清除搜索" @click="query=''"><X/></button><button :class="{on:filters}" title="搜索选项" @click="filters=!filters"><ListFilter/></button></div>
+<div class="tools tabs"><button v-for="name in ['转写文本','智能清理']" :class="{selected:tab===name}" @click="tab=name">{{name}}</button><i/><button title="查看原始识别" :disabled="!state.raw.length" @click="panel='原始记录'"><FileText/></button><button :class="{on:follow}" title="跟随播放" @click="follow=!follow"><LocateFixed/></button></div>
+<template v-if="tab==='智能清理'">
+<div class="tools"><button v-for="k in ['语气词','停顿']" :class="{on:kind===k}" @click="kind=k">{{k}}</button><i/><button v-if="kind==='语气词'" @click="panel='清理词库'">词库与方案</button><button v-else class="primary" @click="detect" :disabled="!media||!!busy">检测停顿</button></div>
+<div class="filters" v-if="kind==='停顿'"><label>阈值 dB <input type="number" v-model="threshold"></label><label>最短秒 <input type="number" min=".1" step=".1" v-model="minimum"></label><label>保护秒 <input type="number" min="0" step=".01" v-model="protect"></label><label><input type="checkbox" v-model="vad">Silero VAD</label><label><input type="checkbox" v-model="region">仅选区</label></div>
+<div class="tools compact"><small>{{candidates.length}} 项 · 已排除 {{candidates.length-available.length}} · 可减 {{(duration(available)/1e6).toFixed(2)}} 秒</small><i/><button @click="selection=[...available]">选全部</button><button v-if="kind==='语气词'" @click="selection=available.filter(m=>m.suggest)">选建议项</button></div>
+<div class="list"><div v-if="!candidates.length" class="empty" style="padding:32px">暂无候选</div>
+<div v-for="m in candidates" class="tools candidate" :class="{quiet:ignored.includes(m.id)}">
+<input type="checkbox" :disabled="ignored.includes(m.id)" :checked="selection.some(s=>s.id===m.id)" @change="choose(m)">
+<button @click="seek(m.a)"><code>{{fmt(m.a)}}</code><b>{{m.text}}</b></button><small :title="m.reason">{{m.suggest?'建议删除':'待确认'}} · {{((m.b-m.a)/1e6).toFixed(2)}} s</small><i/><button title="试听上下文" @click="audition([m])"><Play/></button><button @click="ignore(m)">{{ignored.includes(m.id)?'还原':'排除'}}</button></div>
+</div>
+<div class="tools compact">保留 <input type="number" style="width:65px" v-model="retain" min="0" step=".1"> 秒<button @click="apply('缩短')">缩短选区</button><i/><small>已选 {{selection.length}} 项 · {{(duration(selection)/1e6).toFixed(2)}} 秒</small></div>
+</template>
+<template v-if="tab==='转写文本'"><div class="finder"><Search/><input ref="searchBox" v-model="query" placeholder="搜索转写文本　⌘ F" @keydown.enter.prevent="jump($event.shiftKey?-1:1)"><small>{{hits===null?'正则错误':(matches.length?current+1:0)+' / '+matches.length}}</small><button title="上一项" @click="jump(-1)"><ChevronUp/></button><button title="下一项" @click="jump(1)"><ChevronDown/></button><button title="清除搜索" @click="query=''"><X/></button><button :class="{on:filters}" title="搜索选项" @click="filters=!filters"><ListFilter/></button></div>
 <div class="filters" v-if="filters">
 <label><input type="checkbox" v-model="options.punct">忽略标点</label><label><input type="checkbox" v-model="options.space">忽略空格</label><label><input type="checkbox" v-model="options.case">区分大小写</label><label><input type="checkbox" v-model="options.live">仅未删</label>
 <label><input type="checkbox" v-model="options.regex" @change="options.multi=false">正则</label><label><input type="checkbox" v-model="options.multi" @change="options.regex=false">多关键词</label>
@@ -179,11 +276,11 @@ function hasSelection(){return !getSelection()?.isCollapsed}
 <div class="row"><input type="checkbox" :checked="selection.some(s=>s.a===r.a&&s.b===r.b)" @change="choose(r)"><button @click="seek(r.a)"><span class="who">{{r.speaker?'说话人 '+r.speaker:'未分配'}}</span><code>{{fmt(r.a)}}</code></button><i/><button title="试听本句" @click="audition([r])"><Headphones/></button><button title="纠正转写" @click="editRow(r)"><Pencil/></button></div>
 <p><span v-for="n in r.last-r.first+1" :data-word="r.first+n-1" :class="wordClass(r.first+n-1)" @click="!hasSelection()&&seek(wordList[r.first+n-1].a)">{{wordList[r.first+n-1].text}}</span></p>
 </section></div>
-<div class="tools compact"><button title="全选" @click="selection=[...sentences]"><CheckSquare/></button><button title="清空选区" @click="selection=[]"><Square/></button><button :class="{on:loop}" @click="loop=!loop" title="循环试听"><Repeat2/></button><button :disabled="!targets.length" @click="audition()"><Play/>试听</button><!-- edits --></div>
+</template><div class="tools compact"><button title="全选" @click="selection=tab==='智能清理'?[...available]:[...sentences]"><CheckSquare/></button><button title="清空选区" @click="selection=[]"><Square/></button><button :class="{on:loop}" @click="loop=!loop" title="循环试听"><Repeat2/></button><button :disabled="!targets.length" @click="audition()"><Play/>试听</button><button :disabled="!targets.length" @click="apply('删除')"><Trash2/>删除</button><button :disabled="!targets.length" @click="apply('静音')">静音</button><button :disabled="!targets.length" @click="apply('仅保留')">仅保留</button><button :disabled="!targets.length" @click="apply('恢复')">恢复</button><!-- edits --></div>
 </aside><div class="resize" @pointerdown="resize(true,$event)"></div>
-<section class="preview"><div class="tools"><b>预览</b><small v-if="meta">{{meta.video?meta.video.width+' × '+meta.video.height+'　'+meta.fps.toFixed(2)+' fps'+(meta.vfr?' · VFR':''):'音频'}} {{media.proxy?' · 代理':''}}</small><i/><select v-model="scale" title="画面缩放"><option v-for="n in [1,1.5,2,.5]" :value="n">{{n===1?'适应':n*100+'%'}}</option></select></div>
+<section class="preview"><div class="tools"><button @click="edited=!edited" :class="{on:edited}">{{edited?'剪辑预览':'原始素材'}}</button><code>{{fmt(edited?map.output(time):time)}} / {{fmt(edited?map.total:length)}}</code><small v-if="meta">{{meta.video?meta.video.width+' × '+meta.video.height+'　'+meta.fps.toFixed(2)+' fps'+(meta.vfr?' · VFR':''):'音频'}} {{media.proxy?' · 代理':''}}</small><i/><select v-model="scale" title="画面缩放"><option v-for="n in [1,1.5,2,.5]" :value="n">{{n===1?'适应':n*100+'%'}}</option></select></div>
 <div class="screen" ref="viewer" @dblclick="viewer?.requestFullscreen()" @click="toggle">
-<template v-if="media"><video ref="video" :src="media.src" :volume="volume" :muted="muted" :playbackRate="speed" :style="{transform:'scale('+scale+')',opacity:hidden[1]?0:1}" @loadedmetadata="seek(time)" @error="proxy" @play="startTick" @pause="playing=false" @ended="playing=false"/>
+<template v-if="media"><video ref="video" :src="media.src" :volume="volume" :muted="muted||silent" :playbackRate="speed" :style="{transform:'scale('+scale+')',opacity:hidden[1]?0:1}" @loadedmetadata="seek(time)" @error="proxy" @play="startTick" @pause="playing=false" @ended="playing=false"/>
 <div v-if="!meta.video" class="empty"><Music2/><b>{{meta.name}}</b>{{fmt(time)}}</div><div v-if="nowCaption&&!hidden[0]" class="caption">{{nowCaption}}</div></template>
 <div v-else class="empty"><Import/><b>拖入音频或视频</b><button class="primary" @click.stop="open()">选择本地文件</button></div>
 </div>
@@ -191,11 +288,15 @@ function hasSelection(){return !getSelection()?.isCollapsed}
 <div class="tools controls"><select v-model="speed"><option v-for="n in [.5,.75,1,1.25,1.5,2]" :value="n">{{n}}×</option></select><i/><button title="后退 5 秒" @click="seek(time-5e6)"><RotateCcw/></button><button title="上一帧" @click="step(-1)"><StepBack/></button><button title="播放或暂停" @click="toggle" class="play"><component :is="playing?Pause:Play"/></button><button title="下一帧" @click="step(1)"><StepForward/></button><button title="前进 5 秒" @click="seek(time+5e6)"><RotateCw/></button><i/><button title="静音" @click="muted=!muted"><component :is="muted?VolumeX:Volume2"/></button><input type="range" min="0" max="1" step=".01" v-model.number="volume"><button title="全屏" @click="viewer?.requestFullscreen()"><Maximize/></button></div>
 </section></article>
 <div class="resize horizontal" @pointerdown="resize(false,$event)"></div>
-<Timeline ref="timeline" :style="{height:height+'vh'}" :length="length" :time="time" :media="media" :selection="selection" :matches="matches" :current="current" :cuts="state.cuts" :mutes="state.mutes" :captions="state.captions" :marks="state.marks" :snapPoints="points" :muted="muted" @seek="seek" @select="selection=$event" @split="split" @mute="muted=!muted" @lock="locks=$event" @visibility="hidden=$event" @visible="visible"><small>{{selection.length?fmt(selection[0].a)+' – '+fmt(selection[0].b):''}}</small></Timeline>
+<Timeline ref="timeline" :style="{height:height+'vh'}" :length="length" :time="time" :media="media" :selection="selection"  :matches="tab==='智能清理'?available:matches" :current="current" :cuts="state.cuts" :mutes="state.mutes" :captions="state.captions" :marks="state.marks" :snapPoints="points" :muted="muted" @seek="seek" @select="selection=$event" @split="split" @mute="muted=!muted" @lock="locks=$event" @visibility="hidden=$event" @visible="visible"><button title="选中播放头所在分段" @click="splitAt(time)">选片段</button><button title="复制源时间码" @click="copyTime"><Bookmark/></button><small>{{selection.length?fmt(selection[0].a)+' – '+fmt(selection[0].b):''}}</small><template v-if="targets.length"><small>{{(duration(targets)/1e6).toFixed(3)}} s</small><button @click="panel='调整选区'">微调</button></template></Timeline>
 <footer><span class="dot"/>{{busy||status}}<template v-if="busy"><progress :value="progress||undefined" max="1"/><button @click="api.call('cancel')">取消</button></template><i/><small>本地处理</small><span class="sep"/>SoundGap 0.1</footer>
 <div class="shade" v-if="panel" @click.self="panel=''"><section class="dialog"><div class="tools"><b>{{panel}}</b><i/><button @click="panel=''"><X/></button></div>
 <template v-if="panel==='最近打开'"><button v-if="prefs.recovery" @click="open('recover')">恢复自动暂存</button><button v-for="p in prefs.recent" @click="open('recent',{path:p})">{{p.split('/').pop()}}</button></template>
-<template v-if="panel==='原始记录'"><p v-for="record in state.raw">{{record.model}} · {{record.unaligned.length}} 个零时长单位<br>{{record.raw.map((s:any)=>s.text).join(' / ')}}</p></template>
+<template v-if="panel==='清理词库'"><div class="row"><select @change="plan=($event.target as HTMLSelectElement).value;dict=plans[plan]"><option disabled selected>加载方案</option><option v-for="(_,k) in plans">{{k}}</option></select><input v-model="plan"><button @click="plans[plan]=dict;change()">保存方案</button></div>
+<textarea v-model="dict" rows="4" placeholder="用空格或换行分隔关键词" @change="change"></textarea>
+<div class="filters"><button v-for="w in terms" :class="{on:!disabled.includes(w)}" @click="disabled=disabled.includes(w)?disabled.filter(t=>t!==w):[...disabled,w]">{{w}} · {{candidates.filter(m=>m.text===w).length}}</button></div>
+<div class="row"><button @click="importWords">导入 JSON</button><button @click="api.call('dictionary',{list:terms})">导出词库</button><i/><button class="primary" @click="panel='';change()">完成</button></div></template>
+<template v-if="panel==='调整选区'&&targets.length"><div class="row" v-for="side in (['a','b'] as const)">{{side==='a'?'入点':'出点'}} <code>{{fmt(targets[0][side])}}</code><button v-for="n in [-1,1]" @click="adjust(side,n)">{{n}} ms</button><button v-for="n in [-1,1]" @click="adjust(side,n,true)">{{n}} 帧</button></div><button @click="audition()">试听</button></template><template v-if="panel==='原始记录'"><p v-for="record in state.raw">{{record.model}} · {{record.unaligned.length}} 个零时长单位<br>{{record.raw.map((s:any)=>s.text).join(' / ')}}</p></template>
 <template v-if="panel==='编辑转写'"><textarea v-model="edit.text" rows="4"></textarea>
 <label>说话人 <input v-model="edit.speaker" placeholder="输入名称或 A+B"></label><label><input type="checkbox" v-model="edit.all">同时更新同一说话人</label>
 <div class="row">时间（秒）<input type="number" v-model="edit.begin" step=".01">至<input type="number" v-model="edit.end" step=".01"></div>

@@ -109,4 +109,16 @@ def pauses(wav,threshold,minimum,protect,regions):
                     start=None
                 pos+=10000
         if start is not None:ranges.append((start,round(len(f)/16000*1e6)))
-    return [dict(a=a+protect,b=b-protect,text='停顿') for a,b in ranges if b-a>=minimum and b-a>2*protect and not any(x<b and a<y for x,y in regions)]
+    if protect < 0 or minimum <= 0:raise ValueError("请检查保护和静音时长")
+    quiet=[]
+    k=0
+    for a,b in ranges:
+        while k<len(regions) and regions[k][1]<=a:k+=1
+        j=k
+        while j<len(regions) and regions[j][0]<b:
+            x,y=regions[j]
+            if x>a:quiet.append((a,x))
+            a=max(a,y)
+            j+=1
+        if a<b:quiet.append((a,b))
+    return [dict(a=a+protect,b=b-protect,text='停顿') for a,b in quiet if b-a>=minimum and b-a>2*protect]
